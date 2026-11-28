@@ -1,13 +1,20 @@
+use crate::config::SharedConfig;
 use bevy::prelude::*;
 
-fn setup_light(mut commands: Commands) {
+fn setup_light(mut commands: Commands, cfg: Res<SharedConfig>) {
+    let w = &cfg.0.world;
     commands.spawn((
         DirectionalLight {
             shadow_maps_enabled: true,
-            illuminance: 7_000.0,
+            illuminance: w.light_illuminance,
             ..default()
         },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, 0.5, 0.0)),
+        Transform::from_rotation(Quat::from_euler(
+            EulerRot::XYZ,
+            w.light_pitch,
+            w.light_yaw,
+            0.0,
+        )),
     ));
 }
 
