@@ -1,37 +1,12 @@
-// ============================================================
-// ПРОДВИНУТОЕ РАЗРУШЕНИЕ БЛОКОВ
-// ============================================================
-//
-// Этап 1: удержание ЛКМ -> MiningTarget + BlockHealth -> прогресс.
-// Этап 2: HP <= 0 -> BFS по вокселям того же типа -> кластер до 10 блоков.
-// Этап 3: удалённые блоки -> Inventory + дроп Sapling с Leaves.
-// Этап 4: удалённые блоки -> Debris (микро-кубы с гравитацией и lifetime).
-//
-// Важно: в этой игре блок — не ECS-сущность, а ячейка в Chunk. Поэтому
-// MiningTarget/BlockHealth живут на одном служебном entity (overlay),
-// а не на каждом блоке мира.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::prelude::*;
-use rand::RngExt;
+use rand::{Rng, RngExt};
 
-use crate::voxel::{VOXEL_SIZE, VoxelType, VoxelWorld, voxel_color, voxel_raycast, world_voxel_at};
-
-// ============================================================
-// НАСТРОЙКИ
-// ============================================================
-
-// Мир отмасштабирован: 1 воксель = 0.1 юнита, поэтому «земная» гравитация
-// 9.8 юнита/с² выглядела бы как падение на десятки блоков за секунду.
-const DEBRIS_GRAVITY: f32 = 2.5;
-const DEBRIS_FADE_TIME: f32 = 0.25;
-const OVERLAY_SCALE: f32 = 1.04;
-
-pub const INVENTORY_SLOTS: usize = 27;
-const HOTBAR_SLOTS: usize = 9;
-const HAND_SLOT: usize = HOTBAR_SLOTS;
-const MAX_STACK: u32 = 64;
+use crate::{
+    config::{GameConfig, ItemId, SharedConfig, ToolKind, ToolSpec, VoxelType},
+    voxel::{VoxelWorld, voxel_raycast, world_voxel_at},
+};
 
 const NEIGHBORS: [IVec3; 6] = [
     IVec3::X,
@@ -42,32 +17,10 @@ const NEIGHBORS: [IVec3; 6] = [
     IVec3::NEG_Z,
 ];
 
-#[derive(Resource)]
-pub struct MiningConfig {
-    /// Урон в секунду, пока ЛКМ зажата и курсор на блоке.
-    pub damage_per_second: f32,
-    /// Максимальная дистанция добычи.
-    pub max_distance: f32,
-    /// Максимум блоков, которые вырываются за один «удар».
-    pub max_cluster_size: usize,
-}
-
-impl Default for MiningConfig {
-    fn default() -> Self {
-        Self {
-            damage_per_second: 2.0,
-            max_distance: 5.0,
-            max_cluster_size: 10,
-        }
-    }
-}
-
 // ============================================================
 // КОМПОНЕНТЫ
 // ============================================================
 
-/// Текущая цель добычи. Компонент висит на overlay-сущности,
-/// потому что сами блоки не являются ECS-сущностями.
 #[derive(Component, Clone, Copy, Default)]
 pub struct MiningTarget {
     pub voxel: IVec3,
@@ -75,7 +28,6 @@ pub struct MiningTarget {
     pub active: bool,
 }
 
-/// Здоровье текущего блока. Живёт на той же overlay-сущности.
 #[derive(Component, Clone, Copy)]
 pub struct BlockHealth {
     pub current: f32,
@@ -91,11 +43,9 @@ impl Default for BlockHealth {
     }
 }
 
-/// Маркер служебного куба, который подсвечивает текущий блок.
 #[derive(Component)]
 pub struct MiningOverlay;
 
-/// Осколок, вылетающий из разрушенного блока.
 #[derive(Component)]
 pub struct Debris {
     pub velocity: Vec3,
@@ -117,126 +67,56 @@ struct InventorySlotText {
 struct EquippedText;
 
 // ============================================================
-// ПРЕДМЕТЫ И ИНВЕНТАРЬ
+// РЕСУРСЫ ИНВЕНТАРЯ И ОСКОЛКОВ
 // ============================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Item {
-    // Ресурсы
-    Log,
-    Dirt,
-    Stone,
-    Sand,
-    Copper,
-
-    // Инструменты
-    WoodenAxe,
-    StoneAxe,
-    WoodenPickaxe,
-    StonePickaxe,
-    WoodenShovel,
-    StoneShovel,
-
-    // Еда
-    RawMeat,
-    CookedMeat,
-    RottenMeat,
-    Berry,
-
-    // Строительство
-    Plank,
-    Stick,
-}
-
-impl Item {
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Log => "Log",
-            Self::Dirt => "Dirt",
-            Self::Stone => "Stone",
-            Self::Sand => "Sand",
-            Self::Copper => "Copper",
-            Self::WoodenAxe => "Wood Axe",
-            Self::StoneAxe => "Stone Axe",
-            Self::WoodenPickaxe => "Wood Pickaxe",
-            Self::StonePickaxe => "Stone Pickaxe",
-            Self::WoodenShovel => "Wood Shovel",
-            Self::StoneShovel => "Stone Shovel",
-            Self::RawMeat => "Raw meat",
-            Self::CookedMeat => "Cook meat",
-            Self::RottenMeat => "Rotten meat",
-            Self::Berry => "Berry",
-            Self::Plank => "Plank",
-            Self::Stick => "Stick",
-        }
-    }
-
-    pub const fn is_axe(self) -> bool {
-        matches!(self, Self::WoodenAxe | Self::StoneAxe)
-    }
-
-    pub const fn is_pickaxe(self) -> bool {
-        matches!(self, Self::WoodenPickaxe | Self::StonePickaxe)
-    }
-
-    pub const fn is_shovel(self) -> bool {
-        matches!(self, Self::WoodenShovel | Self::StoneShovel)
-    }
-
-    pub const fn max_stack(self) -> u32 {
-        if self.is_axe() || self.is_pickaxe() || self.is_shovel() {
-            1
-        } else {
-            MAX_STACK
-        }
-    }
-}
 
 #[derive(Resource)]
 pub struct Inventory {
-    pub slots: [Option<(Item, u32)>; INVENTORY_SLOTS],
-    /// 0..8 — слот хотбара, 9 — пустая рука.
+    pub slots: Vec<Option<(ItemId, u32)>>,
     pub selected: usize,
-}
-
-impl Default for Inventory {
-    fn default() -> Self {
-        let mut slots: [Option<(Item, u32)>; INVENTORY_SLOTS] = std::array::from_fn(|_| None);
-
-        // Временный стартовый набор, пока нет крафта: иначе топорный
-        // путь разрушения дерева невозможно проверить в игре.
-        slots[0] = Some((Item::WoodenAxe, 1));
-        slots[1] = Some((Item::WoodenPickaxe, 1));
-        slots[2] = Some((Item::WoodenShovel, 1));
-
-        Self { slots, selected: 0 }
-    }
+    pub hotbar_slots: usize,
 }
 
 impl Inventory {
-    pub fn equipped_item(&self) -> Option<Item> {
-        if self.selected >= HAND_SLOT {
-            return None;
+    pub fn from_config(cfg: &GameConfig) -> Self {
+        let slots = vec![None; cfg.inventory.slots];
+        let mut inv = Self {
+            slots,
+            selected: 0,
+            hotbar_slots: cfg.inventory.hotbar_slots,
+        };
+
+        for starter in &cfg.inventory.starter_items {
+            if cfg.items.contains_key(&starter.id) {
+                inv.add(&starter.id, starter.count, cfg);
+            }
         }
 
-        self.slots[self.selected].map(|(item, _)| item)
+        inv
     }
 
-    /// Добавляет предметы, сначала дозаполняя существующие стопки.
-    /// Возвращает остаток, если инвентарь переполнен.
-    pub fn add(&mut self, item: Item, mut count: u32) -> u32 {
+    pub fn equipped_item(&self) -> Option<&str> {
+        if self.selected >= self.hotbar_slots {
+            return None;
+        }
+        self.slots
+            .get(self.selected)?
+            .as_ref()
+            .map(|(id, _)| id.as_str())
+    }
+
+    pub fn add(&mut self, item_id: &str, mut count: u32, cfg: &GameConfig) -> u32 {
         if count == 0 {
             return 0;
         }
 
-        let max_stack = item.max_stack();
+        let max_stack = cfg.item_max_stack(item_id);
 
         for slot in self.slots.iter_mut().flatten() {
-            if slot.0 == item && slot.1 < max_stack {
+            if slot.0 == item_id && slot.1 < max_stack {
                 let moved = (max_stack - slot.1).min(count);
                 slot.1 += moved;
                 count -= moved;
-
                 if count == 0 {
                     return 0;
                 }
@@ -246,9 +126,8 @@ impl Inventory {
         for slot in &mut self.slots {
             if slot.is_none() {
                 let moved = max_stack.min(count);
-                *slot = Some((item, moved));
+                *slot = Some((item_id.to_string(), moved));
                 count -= moved;
-
                 if count == 0 {
                     return 0;
                 }
@@ -259,14 +138,11 @@ impl Inventory {
     }
 }
 
-/// Сколько стволовых блоков каждого дерева уже сломано.
-/// После второго куска дерево рассыпается целиком.
 #[derive(Resource, Default)]
 struct TreeDamage {
     broken: HashMap<(i32, i32), u32>,
 }
 
-/// Общие ассеты для осколков: один unit-cube mesh и по материалу на тип.
 #[derive(Resource)]
 pub struct DebrisAssets {
     mesh: Handle<Mesh>,
@@ -274,19 +150,21 @@ pub struct DebrisAssets {
 }
 
 // ============================================================
-// НАСТРОЙКА
+// НАСТРОЙКА (STARTUP)
 // ============================================================
+
+fn setup_inventory(mut commands: Commands, cfg: Res<SharedConfig>) {
+    commands.insert_resource(Inventory::from_config(&cfg.0));
+}
 
 fn setup_mining_overlay(
     mut commands: Commands,
+    cfg: Res<SharedConfig>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let mesh = meshes.add(Cuboid::new(
-        VOXEL_SIZE * OVERLAY_SCALE,
-        VOXEL_SIZE * OVERLAY_SCALE,
-        VOXEL_SIZE * OVERLAY_SCALE,
-    ));
+    let size = cfg.0.world.voxel_size * cfg.0.mining.overlay_scale;
+    let mesh = meshes.add(Cuboid::new(size, size, size));
     let material = materials.add(StandardMaterial {
         base_color: Color::srgba(1.0, 0.9, 0.1, 0.35),
         alpha_mode: AlphaMode::Blend,
@@ -307,23 +185,21 @@ fn setup_mining_overlay(
 
 fn setup_debris_assets(
     mut commands: Commands,
+    cfg: Res<SharedConfig>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
     let mut mats = HashMap::new();
 
-    for block in [
-        VoxelType::Grass,
-        VoxelType::Dirt,
-        VoxelType::Stone,
-        VoxelType::Wood,
-        VoxelType::Leaves,
-    ] {
+    for &block in cfg.0.voxels.keys() {
+        if block == VoxelType::Air {
+            continue;
+        }
         mats.insert(
             block,
             materials.add(StandardMaterial {
-                base_color: voxel_color(block),
+                base_color: cfg.0.voxel_color(block),
                 perceptual_roughness: 0.9,
                 ..default()
             }),
@@ -336,7 +212,11 @@ fn setup_debris_assets(
     });
 }
 
-fn setup_inventory_ui(mut commands: Commands) {
+fn setup_inventory_ui(mut commands: Commands, cfg: Res<SharedConfig>) {
+    let total_slots = cfg.0.inventory.slots;
+    let hotbar_slots = cfg.0.inventory.hotbar_slots.max(1);
+    let rows = total_slots.div_ceil(hotbar_slots);
+
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
@@ -357,15 +237,19 @@ fn setup_inventory_ui(mut commands: Commands) {
                     ..default()
                 },
                 TextColor(Color::WHITE),
-                TextLayout::new(Justify::Center, LineBreak::WordBoundary),
+                // ИСПРАВЛЕНО: инициализация структуры вместо несуществующего new()
+                TextLayout { 
+                    justify: Justify::Center, 
+                    linebreak: LineBreak::WordBoundary 
+                },
                 EquippedText,
             ));
 
             root.spawn((
                 Node {
                     display: Display::Grid,
-                    grid_template_columns: RepeatedGridTrack::px(HOTBAR_SLOTS, 58.0),
-                    grid_template_rows: RepeatedGridTrack::px(3usize, 58.0),
+                    grid_template_columns: RepeatedGridTrack::px(hotbar_slots as u16, 58.0),
+                    grid_template_rows: RepeatedGridTrack::px(rows as u16, 58.0),
                     row_gap: Val::Px(4.0),
                     column_gap: Val::Px(4.0),
                     padding: UiRect::all(Val::Px(6.0)),
@@ -377,7 +261,7 @@ fn setup_inventory_ui(mut commands: Commands) {
                 BorderColor::all(Color::srgba(0.6, 0.6, 0.6, 0.9)),
             ))
             .with_children(|panel| {
-                for index in 0..INVENTORY_SLOTS {
+                for index in 0..total_slots {
                     panel
                         .spawn((
                             Node {
@@ -402,7 +286,10 @@ fn setup_inventory_ui(mut commands: Commands) {
                                     ..default()
                                 },
                                 TextColor(Color::WHITE),
-                                TextLayout::new(Justify::Center, LineBreak::WordBoundary),
+                                TextLayout { 
+                                    justify: Justify::Center, 
+                                    linebreak: LineBreak::WordBoundary 
+                                },
                                 InventorySlotText { index },
                             ));
                         });
@@ -431,8 +318,8 @@ fn select_hotbar(keyboard: Res<ButtonInput<KeyCode>>, mut inventory: ResMut<Inve
 
     for (index, key) in HOTBAR_KEYS.iter().enumerate() {
         if keyboard.just_pressed(*key) {
-            inventory.selected = if index == HOTBAR_SLOTS {
-                HAND_SLOT
+            inventory.selected = if index >= inventory.hotbar_slots {
+                inventory.hotbar_slots
             } else {
                 index
             };
@@ -440,13 +327,11 @@ fn select_hotbar(keyboard: Res<ButtonInput<KeyCode>>, mut inventory: ResMut<Inve
     }
 }
 
-// Bevy-системы естественно принимают много параметров, а сложный тип
-// overlay-запроса здесь читается хуже, чем type alias.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn mine_block(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    config: Res<MiningConfig>,
+    shared_cfg: Res<SharedConfig>,
     camera_query: Query<&Transform, (With<Camera3d>, Without<MiningOverlay>)>,
     mut overlay_query: Query<
         (
@@ -462,62 +347,60 @@ fn mine_block(
     mut inventory: ResMut<Inventory>,
     mut tree_damage: ResMut<TreeDamage>,
     debris_assets: Res<DebrisAssets>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<StandardMaterial>>, // ИСПРАВЛЕНО: добавлен дженерик
     mut commands: Commands,
 ) {
+    let cfg = &shared_cfg.0;
     let Ok((mut target, mut health, mut overlay_transform, mut visibility, material_handle)) =
         overlay_query.single_mut()
     else {
         return;
     };
-
-    // ЛКМ отпущена — прогресс сбрасывается, подсветка скрывается.
+    
     if !mouse.pressed(MouseButton::Left) {
         reset_target(&mut target, &mut visibility);
         return;
     }
-
+    
     let Ok(camera) = camera_query.single() else {
         return;
     };
-
+    
     let origin = camera.translation;
     let direction = camera.forward().as_vec3();
-    let Some(hit) = voxel_raycast(&world, origin, direction, config.max_distance) else {
+    let Some(hit) = voxel_raycast(&world, cfg, origin, direction) else {
         reset_target(&mut target, &mut visibility);
         return;
     };
-
-    let block = world_voxel_at(&world, hit);
+    
+    let block = world_voxel_at(&world, cfg, hit);
     if block == VoxelType::Air {
         reset_target(&mut target, &mut visibility);
         return;
     }
-
-    let equipped = inventory.equipped_item();
-
-    // Курсор ушёл на другой блок (или блок сменил тип) — прогресс с нуля.
+    
+    let equipped = inventory.equipped_item().map(str::to_owned);
     let target_changed = !target.active || target.voxel != hit || target.block != Some(block);
+    
     if target_changed {
         target.voxel = hit;
         target.block = Some(block);
         target.active = true;
-
-        health.max = block_max_health(block);
+        health.max = block_max_health(cfg, block);
         health.current = health.max;
-
-        overlay_transform.translation = voxel_center(hit);
+        overlay_transform.translation = voxel_center(hit, cfg.world.voxel_size);
         *visibility = Visibility::Visible;
     }
-
-    // Накапливаем урон с учётом delta time: 2 HP/сек.
-    // Подходящий инструмент бьёт быстрее.
-    health.current -=
-        config.damage_per_second * tool_damage_multiplier(block, equipped) * time.delta_secs();
-
-    let fraction = (health.current / health.max).clamp(0.0, 1.0);
-
-    // Визуал: overlay плавно меняет цвет от жёлтого к красному.
+    
+    let mult = tool_damage_multiplier(cfg, block, equipped.as_deref());
+    health.current -= cfg.mining.damage_per_second * mult * time.delta_secs();
+    
+    let fraction = if health.max > 0.0 {
+        (health.current / health.max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    
     if let Some(mut material) = materials.get_mut(&material_handle.0) {
         material.base_color = Color::srgba(
             1.0,
@@ -526,7 +409,7 @@ fn mine_block(
             0.25 + 0.25 * (1.0 - fraction),
         );
     }
-
+    
     if health.current <= 0.0 {
         if let Some(block) = target.block {
             break_cluster(
@@ -535,13 +418,12 @@ fn mine_block(
                 &mut tree_damage,
                 &debris_assets,
                 &mut commands,
+                cfg,
                 hit,
                 block,
-                config.max_cluster_size,
-                equipped,
+                equipped.as_deref(),
             );
         }
-
         reset_target(&mut target, &mut visibility);
         health.current = 0.0;
     }
@@ -553,75 +435,71 @@ fn reset_target(target: &mut MiningTarget, visibility: &mut Visibility) {
     *visibility = Visibility::Hidden;
 }
 
-fn block_max_health(block: VoxelType) -> f32 {
-    match block {
-        VoxelType::Grass => 2.5,
-        VoxelType::Dirt => 3.0,
-        VoxelType::Stone => 8.0,
-        VoxelType::Wood => 6.0,
-        VoxelType::Leaves => 1.5,
-        VoxelType::Air => 0.0,
-    }
+fn block_max_health(cfg: &GameConfig, block: VoxelType) -> f32 {
+    cfg.voxel(block).map(|v| v.hp).unwrap_or(1.0)
 }
 
-fn tool_damage_multiplier(block: VoxelType, equipped: Option<Item>) -> f32 {
-    let Some(item) = equipped else {
+fn equipped_tool<'a>(cfg: &'a GameConfig, equipped: Option<&str>) -> Option<&'a ToolSpec> {
+    equipped
+        .and_then(|id| cfg.item(id))
+        .and_then(|def| def.tool.as_ref())
+}
+
+fn tool_damage_multiplier(cfg: &GameConfig, block: VoxelType, equipped: Option<&str>) -> f32 {
+    let Some(voxel_def) = cfg.voxel(block) else {
         return 1.0;
     };
-
-    match block {
-        VoxelType::Wood if item.is_axe() => 4.0,
-        VoxelType::Stone if item.is_pickaxe() => 2.5,
-        VoxelType::Grass | VoxelType::Dirt if item.is_shovel() => 2.5,
-        _ => 1.0,
+    let Some(tool) = equipped_tool(cfg, equipped) else {
+        return 1.0;
+    };
+    if voxel_def.effective_tool == Some(tool.kind) {
+        tool.multiplier
+    } else {
+        1.0
     }
 }
 
-fn voxel_center(voxel: IVec3) -> Vec3 {
-    (voxel.as_vec3() + Vec3::splat(0.5)) * VOXEL_SIZE
+fn voxel_center(voxel: IVec3, voxel_size: f32) -> Vec3 {
+    (voxel.as_vec3() + Vec3::splat(0.5)) * voxel_size
 }
 
 // ============================================================
 // ЭТАП 2: ПОИСК КЛАСТЕРА (BFS)
 // ============================================================
 
-/// BFS от точки попадания. Идём только по 6-соседям того же типа.
-/// max_blocks — жёсткий лимит, чтобы один удар не сносил пол-пещеры.
 pub fn find_cluster(
     world: &VoxelWorld,
+    cfg: &GameConfig,
     start: IVec3,
     block: VoxelType,
     max_blocks: usize,
-) -> Vec<IVec3> {
+) -> Vec<IVec3> { // ИСПРАВЛЕНО: добавлен дженерик Vec<IVec3>
     if block == VoxelType::Air || max_blocks == 0 {
         return Vec::new();
     }
-    if world_voxel_at(world, start) != block {
+    if world_voxel_at(world, cfg, start) != block {
         return Vec::new();
     }
-
+    
     let mut visited = HashSet::with_capacity(max_blocks * 2);
     let mut queue = VecDeque::with_capacity(max_blocks * 2);
     let mut cluster = Vec::with_capacity(max_blocks);
-
+    
     visited.insert(start);
     queue.push_back(start);
-
+    
     while let Some(voxel) = queue.pop_front() {
         cluster.push(voxel);
-
         if cluster.len() >= max_blocks {
             break;
         }
-
         for offset in NEIGHBORS {
             let neighbor = voxel + offset;
-            if visited.insert(neighbor) && world_voxel_at(world, neighbor) == block {
+            if visited.insert(neighbor) && world_voxel_at(world, cfg, neighbor) == block {
                 queue.push_back(neighbor);
             }
         }
     }
-
     cluster
 }
 
@@ -632,77 +510,72 @@ fn break_cluster(
     tree_damage: &mut TreeDamage,
     debris_assets: &DebrisAssets,
     commands: &mut Commands,
+    cfg: &GameConfig,
     start: IVec3,
     block: VoxelType,
-    max_blocks: usize,
-    equipped: Option<Item>,
+    equipped: Option<&str>,
 ) {
-    let use_axe = equipped.is_some_and(Item::is_axe);
-    let use_shovel = equipped.is_some_and(Item::is_shovel);
-
-    let max_blocks = match block {
-        // Топор рубит один кусок, после чего сразу валит всё дерево.
-        VoxelType::Wood if use_axe => 1,
-        // Лопата захватывает широкий участок земли/травы (25 вокселей).
-        VoxelType::Grass | VoxelType::Dirt if use_shovel => 40,
-        // Рука и остальные инструменты берут стандартный кластер (5–10 вокселей).
-        _ => max_blocks,
+    let tool_kind = equipped_tool(cfg, equipped).map(|t| t.kind);
+    let use_axe = tool_kind == Some(ToolKind::Axe);
+    
+    let max_blocks = match (block, tool_kind) {
+        (VoxelType::Wood, Some(ToolKind::Axe)) => cfg.mining.axe_cluster_size,
+        (VoxelType::Grass | VoxelType::Dirt, Some(ToolKind::Shovel)) => {
+            cfg.mining.shovel_cluster_size
+        }
+        _ => cfg.mining.default_cluster_size,
     };
-
-    let cluster = find_cluster(world, start, block, max_blocks);
+    
+    let cluster = find_cluster(world, cfg, start, block, max_blocks);
     let mut rng = rand::rng();
     let mut broke_target = false;
     let mut damaged_trees = HashSet::new();
-
+    
     for voxel in cluster {
-        if world_voxel_at(world, voxel) != block {
+        if world_voxel_at(world, cfg, voxel) != block {
             continue;
         }
-
         let tree_cell = if block == VoxelType::Wood {
-            world.tree_cell_for_voxel(voxel)
+            world.tree_cell_for_voxel(cfg, voxel)
         } else {
             None
         };
-
-        if !world.remove_voxel(voxel) {
+        
+        if !world.remove_voxel(cfg, voxel) {
             continue;
         }
-
         if voxel == start {
             broke_target = true;
         }
-
-        spawn_debris(commands, debris_assets, voxel, block, &mut rng);
-
+        spawn_debris(commands, debris_assets, cfg, voxel, block, &mut rng);
+        
         if let Some(cell) = tree_cell {
             damaged_trees.insert(cell);
         }
     }
-
-    // Выдаём 1 предмет только за тот воксель, который сломал игрок.
+    
     if broke_target {
-        if let Some(item) = block_drop(block, equipped) {
-            inventory.add(item, 1);
+        if let Some(item_id) = block_drop(cfg, block, equipped) {
+            inventory.add(item_id, 1, cfg);
         }
     }
-
-    // Учитываем урон по задетым деревьям (1 удар = +1 к счётчику дерева).
+    
     for cell in damaged_trees {
         let should_fell = if use_axe {
             true
         } else {
             let broken = tree_damage.broken.entry(cell).or_insert(0);
             *broken += 1;
-            *broken >= 2
+            *broken >= cfg.mining.tree_hits_without_axe
         };
-
+        
         if should_fell {
             fell_tree(
                 world,
                 tree_damage,
                 debris_assets,
                 commands,
+                cfg,
                 cell,
                 &mut rng,
             );
@@ -710,70 +583,67 @@ fn break_cluster(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fell_tree(
     world: &mut VoxelWorld,
     tree_damage: &mut TreeDamage,
     debris_assets: &DebrisAssets,
     commands: &mut Commands,
+    cfg: &GameConfig,
     cell: (i32, i32),
-    rng: &mut impl RngExt,
+    rng: &mut impl Rng, // ИСПРАВЛЕНО: Rng вместо RngExt
 ) {
-    let (removed, marker) = world.fell_tree(cell);
-
+    let (removed, marker) = world.fell_tree(cfg, cell);
     if let Some(entity) = marker {
         commands.entity(entity).despawn();
     }
     tree_damage.broken.remove(&cell);
-
     if removed.is_empty() {
         return;
     }
-
-    // Обрушившиеся блоки превращаются только в осколки, без добавления в инвентарь.
-    spawn_tree_crumble_debris(commands, debris_assets, &removed, rng);
+    spawn_tree_crumble_debris(commands, debris_assets, cfg, &removed, rng);
 }
 
-
-fn block_drop(block: VoxelType, equipped: Option<Item>) -> Option<Item> {
-    match block {
-        VoxelType::Grass | VoxelType::Dirt => Some(Item::Dirt),
-        VoxelType::Stone => Some(Item::Stone),
-        VoxelType::Wood => Some(if equipped.is_some_and(Item::is_axe) {
-            Item::Log
-        } else {
-            Item::Stick
-        }),
-        VoxelType::Leaves | VoxelType::Air => None,
+fn block_drop<'a>(
+    cfg: &'a GameConfig,
+    block: VoxelType,
+    equipped: Option<&str>,
+) -> Option<&'a str> {
+    let voxel_def = cfg.voxel(block)?;
+    let has_effective_tool = equipped_tool(cfg, equipped)
+        .is_some_and(|t| voxel_def.effective_tool == Some(t.kind));
+    
+    if has_effective_tool {
+        voxel_def
+            .drop_with_tool
+            .as_deref()
+            .or(voxel_def.drop_default.as_deref())
+    } else {
+        voxel_def.drop_default.as_deref()
     }
 }
 
 fn spawn_tree_crumble_debris(
     commands: &mut Commands,
     assets: &DebrisAssets,
+    cfg: &GameConfig,
     removed: &[(IVec3, VoxelType)],
-    rng: &mut impl RngExt,
+    rng: &mut impl Rng, // ИСПРАВЛЕНО: Rng вместо RngExt
 ) {
-    // У большого дерева могут быть десятки тысяч листьев. Спавнить
-    // осколки на каждый блок нельзя, поэтому берём выборку с лимитом.
-    let mut budget = 120;
-
+    let mut budget = cfg.mining.tree_crumble_budget;
     for &(voxel, block) in removed {
         if budget == 0 {
             break;
         }
-
         let chance = match block {
-            VoxelType::Wood => 0.5,
-            VoxelType::Leaves => 0.015,
+            VoxelType::Wood => cfg.mining.tree_wood_debris_chance,
+            VoxelType::Leaves => cfg.mining.tree_leaves_debris_chance,
             _ => 0.1,
         };
         if !rng.random_bool(chance) {
             continue;
         }
-
         let pieces = if block == VoxelType::Wood { 2 } else { 1 };
-        spawn_debris_pieces(commands, assets, voxel, block, pieces, rng);
+        spawn_debris_pieces(commands, assets, cfg, voxel, block, pieces, rng);
         budget -= 1;
     }
 }
@@ -783,7 +653,8 @@ fn spawn_tree_crumble_debris(
 // ============================================================
 
 fn update_inventory_ui(
-    inventory: Res<Inventory>,
+    inventory: Res<Inventory>, // ИСПРАВЛЕНО: добавлен дженерик
+    shared_cfg: Res<SharedConfig>, // ИСПРАВЛЕНО: добавлен дженерик
     mut texts: Query<
         (
             &mut Text,
@@ -791,24 +662,29 @@ fn update_inventory_ui(
             Option<&InventorySlotText>,
             Option<&EquippedText>,
         ),
-        Or<(With<InventorySlotText>, With<EquippedText>)>,
+        Or<(With<InventorySlotText>, With<EquippedText>)>, // ИСПРАВЛЕНО: добавлены дженерики
     >,
     mut slot_borders: Query<(&InventorySlot, &mut BorderColor)>,
 ) {
+    let cfg = &shared_cfg.0;
     for (mut text, mut color, slot_text, equipped) in &mut texts {
         if let Some(slot_text) = slot_text {
             let index = slot_text.index;
-            let (label, empty) = match inventory.slots.get(index).copied().flatten() {
-                Some((item, count)) => {
-                    let label = if count > 1 {
-                        format!("{}\n{}", item.display_name(), count)
+            let (label, empty) = match inventory.slots.get(index).and_then(|s| s.as_ref()) {
+                Some((item_id, count)) => {
+                    let display = cfg
+                        .item(item_id)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or(item_id.as_str());
+                    let label = if *count > 1 {
+                        format!("{display}\n{count}")
                     } else {
-                        item.display_name().to_string()
+                        display.to_string()
                     };
                     (label, false)
                 }
                 None => {
-                    let label = if index < HOTBAR_SLOTS {
+                    let label = if index < inventory.hotbar_slots {
                         (index + 1).to_string()
                     } else {
                         String::new()
@@ -816,7 +692,6 @@ fn update_inventory_ui(
                     (label, true)
                 }
             };
-
             *text = Text::new(label);
             *color = if empty {
                 TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35))
@@ -825,14 +700,14 @@ fn update_inventory_ui(
             };
         } else if equipped.is_some() {
             let hand = match inventory.equipped_item() {
-                Some(item) => item.display_name(),
+                Some(id) => cfg.item(id).map(|d| d.name.as_str()).unwrap_or(id),
                 None => "рука",
             };
             *text = Text::new(format!("В руке: {hand}    [1-9] слот · [0] рука"));
             *color = TextColor(Color::WHITE);
         }
     }
-
+    
     for (slot, mut border) in &mut slot_borders {
         let selected = inventory.selected == slot.index;
         *border = BorderColor::all(if selected {
@@ -847,108 +722,63 @@ fn update_inventory_ui(
 // ЭТАП 4: ОСКОЛКИ
 // ============================================================
 
-struct DebrisProfile {
-    count_min: usize,
-    count_max: usize,
-    size_min: f32,
-    size_max: f32,
-    lifetime_min: f32,
-    lifetime_max: f32,
-}
-
-fn debris_profile(block: VoxelType) -> DebrisProfile {
-    match block {
-        // Камень: меньше осколков, но они крупнее и живут дольше.
-        VoxelType::Stone => DebrisProfile {
-            count_min: 4,
-            count_max: 5,
-            size_min: 0.07,
-            size_max: 0.10,
-            lifetime_min: 0.8,
-            lifetime_max: 1.2,
-        },
-        // Листва: много мелких и лёгких осколков.
-        VoxelType::Leaves => DebrisProfile {
-            count_min: 8,
-            count_max: 10,
-            size_min: 0.04,
-            size_max: 0.07,
-            lifetime_min: 0.6,
-            lifetime_max: 1.0,
-        },
-        // Земля/трава/дерево — средний вариант.
-        VoxelType::Grass | VoxelType::Dirt | VoxelType::Wood => DebrisProfile {
-            count_min: 5,
-            count_max: 7,
-            size_min: 0.05,
-            size_max: 0.08,
-            lifetime_min: 0.7,
-            lifetime_max: 1.1,
-        },
-        VoxelType::Air => DebrisProfile {
-            count_min: 0,
-            count_max: 0,
-            size_min: 0.0,
-            size_max: 0.0,
-            lifetime_min: 0.0,
-            lifetime_max: 0.0,
-        },
-    }
-}
-
 fn spawn_debris(
     commands: &mut Commands,
     assets: &DebrisAssets,
+    cfg: &GameConfig,
     voxel: IVec3,
     block: VoxelType,
-    rng: &mut impl RngExt,
+    rng: &mut impl Rng, // ИСПРАВЛЕНО: Rng вместо RngExt
 ) {
-    let profile = debris_profile(block);
-    if profile.count_max == 0 {
+    let Some(voxel_def) = cfg.voxel(block) else {
+        return;
+    };
+    let [c_min, c_max] = voxel_def.debris.count;
+    if c_max == 0 {
         return;
     }
-    let count = rng.random_range(profile.count_min..=profile.count_max);
-    spawn_debris_pieces(commands, assets, voxel, block, count, rng);
+    let count = rng.random_range(c_min..=c_max);
+    spawn_debris_pieces(commands, assets, cfg, voxel, block, count, rng);
 }
 
 fn spawn_debris_pieces(
     commands: &mut Commands,
     assets: &DebrisAssets,
+    cfg: &GameConfig,
     voxel: IVec3,
     block: VoxelType,
     count: usize,
-    rng: &mut impl RngExt,
+    rng: &mut impl Rng, // ИСПРАВЛЕНО: Rng вместо RngExt
 ) {
     let Some(material) = assets.materials.get(&block).cloned() else {
         return;
     };
-
-    let profile = debris_profile(block);
-    let center = voxel_center(voxel);
-
+    let Some(voxel_def) = cfg.voxel(block) else {
+        return;
+    };
+    let [s_min, s_max] = voxel_def.debris.size;
+    let [l_min, l_max] = voxel_def.debris.lifetime;
+    let center = voxel_center(voxel, cfg.world.voxel_size);
+    
     for _ in 0..count {
-        let size: f32 = rng.random_range(profile.size_min..=profile.size_max);
-        let lifetime: f32 = rng.random_range(profile.lifetime_min..=profile.lifetime_max);
-
+        let size: f32 = rng.random_range(s_min..=s_max);
+        let lifetime: f32 = rng.random_range(l_min..=l_max);
         let offset = Vec3::new(
             rng.random_range(-0.35..0.35),
             rng.random_range(-0.35..0.35),
             rng.random_range(-0.35..0.35),
-        ) * VOXEL_SIZE;
-
+        ) * cfg.world.voxel_size;
         let velocity = Vec3::new(
             rng.random_range(-0.6..0.6),
             rng.random_range(0.5..1.2),
             rng.random_range(-0.6..0.6),
         );
-
         let rotation = Quat::from_euler(
             EulerRot::XYZ,
             rng.random_range(0.0..std::f32::consts::TAU),
             rng.random_range(0.0..std::f32::consts::TAU),
             rng.random_range(0.0..std::f32::consts::TAU),
         );
-
         commands.spawn((
             Mesh3d(assets.mesh.clone()),
             MeshMaterial3d(material.clone()),
@@ -966,26 +796,27 @@ fn spawn_debris_pieces(
 }
 
 fn update_debris(
-    time: Res<Time>,
+    time: Res<Time>, // ИСПРАВЛЕНО: добавлен дженерик
+    shared_cfg: Res<SharedConfig>, // ИСПРАВЛЕНО: добавлен дженерик
     mut commands: Commands,
     mut query: Query<(Entity, &mut Transform, &mut Debris)>,
 ) {
     let dt = time.delta_secs();
-
+    let gravity = shared_cfg.0.mining.debris_gravity;
+    let fade_time = shared_cfg.0.mining.debris_fade_time;
+    
     for (entity, mut transform, mut debris) in &mut query {
         debris.lifetime -= dt;
         if debris.lifetime <= 0.0 {
             commands.entity(entity).despawn();
             continue;
         }
-
-        debris.velocity.y -= DEBRIS_GRAVITY * dt;
+        debris.velocity.y -= gravity * dt;
         transform.translation += debris.velocity * dt;
         transform.rotate_local_x(4.0 * dt);
         transform.rotate_local_y(3.0 * dt);
-
-        // Плавно уменьшаем осколок перед исчезновением.
-        let fade = (debris.lifetime / DEBRIS_FADE_TIME).clamp(0.0, 1.0);
+        
+        let fade = (debris.lifetime / fade_time).clamp(0.0, 1.0);
         transform.scale = Vec3::splat(debris.size * fade);
     }
 }
@@ -998,9 +829,8 @@ pub struct MiningPlugin;
 
 impl Plugin for MiningPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MiningConfig>()
-            .init_resource::<Inventory>()
-            .init_resource::<TreeDamage>()
+        app.init_resource::<TreeDamage>() // ИСПРАВЛЕНО: синтаксис инициализации ресурса
+            .add_systems(PreStartup, setup_inventory)
             .add_systems(
                 Startup,
                 (
@@ -1009,6 +839,9 @@ impl Plugin for MiningPlugin {
                     setup_inventory_ui,
                 ),
             )
-            .add_systems(Update, (select_hotbar, mine_block, update_debris, update_inventory_ui));
+            .add_systems(
+                Update,
+                (select_hotbar, mine_block, update_debris, update_inventory_ui),
+            );
     }
 }

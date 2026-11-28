@@ -1,0 +1,175 @@
+[window]
+width = 1280
+height = 720
+
+[player]
+move_speed = 10.0
+sensitivity = 0.01
+spawn_x = 2.5
+spawn_y = 6.6
+spawn_z = 12.5
+spawn_clear_radius = 4.0
+
+[world]
+seed = 67
+voxel_size = 0.1
+chunk_size = 32
+terrain_height = 50
+grass_depth = 5
+dirt_depth = 15
+cave_scale = 0.05
+cave_threshold = 0.3
+light_illuminance = 7000.0
+light_pitch = -0.8
+light_yaw = 0.5
+
+[streaming]
+load_radius = 12
+unload_radius = 14
+vertical_load_radius = 3
+generations_per_frame = 6
+meshes_per_frame = 6
+max_concurrent_jobs = 24
+
+[trees]
+grid = 40
+cell_jitter = 4
+spawn_chance = 0.35
+trunk_height = [30, 50]
+trunk_thickness = [3, 5]
+crown_radius_x = [8, 16]
+crown_radius_y = [8, 16]
+crown_radius_z = [8, 16]
+crown_offset_x = [-2, 2]
+crown_offset_z = [-2, 2]
+hole_chance = [0.05, 0.20]
+
+[mining]
+damage_per_second = 2.0
+max_distance = 5.0
+default_cluster_size = 8
+shovel_cluster_size = 40
+axe_cluster_size = 1
+tree_hits_without_axe = 2
+debris_gravity = 2.5
+debris_fade_time = 0.25
+overlay_scale = 1.04
+tree_crumble_budget = 120
+tree_wood_debris_chance = 0.5
+tree_leaves_debris_chance = 0.015
+
+# Настройки вокселей: HP, цвет [R, G, B], какой инструмент эффективен и что выпадает
+[voxels.Grass]
+hp = 2.5
+color = [0.30, 0.60, 0.20]
+effective_tool = "shovel"
+drop_default = "dirt"
+debris = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+
+[voxels.Dirt]
+hp = 3.0
+color = [0.45, 0.30, 0.15]
+effective_tool = "shovel"
+drop_default = "dirt"
+debris = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+
+[voxels.Stone]
+hp = 8.0
+color = [0.50, 0.50, 0.50]
+effective_tool = "pickaxe"
+drop_default = "stone"
+debris = { count = [1, 1], size = [0.07, 0.10], lifetime = [0.8, 1.2] }
+
+[voxels.Wood]
+hp = 6.0
+color = [0.40, 0.25, 0.10]
+effective_tool = "axe"
+drop_default = "stick"
+drop_with_tool = "log"
+debris = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+
+[voxels.Leaves]
+hp = 1.5
+color = [0.10, 0.50, 0.10]
+debris = { count = [1, 1], size = [0.04, 0.07], lifetime = [0.6, 1.0] }
+
+# Настройки инвентаря и стартовых предметов
+[inventory]
+slots = 27
+hotbar_slots = 9
+default_max_stack = 64
+starter_items = [
+    { id = "wooden_axe", count = 1 },
+    { id = "wooden_pickaxe", count = 1 },
+    { id = "wooden_shovel", count = 1 },
+    { id = "diaomnd_shovel", count = 1 }
+]
+
+# Реестр предметов: чтобы добавить новый предмет, просто допишите секцию [items.<id>]
+[items.log]
+name = "Log"
+
+[items.dirt]
+name = "Dirt"
+
+[items.stone]
+name = "Stone"
+
+[items.sand]
+name = "Sand"
+
+[items.copper]
+name = "Copper"
+
+[items.wooden_axe]
+name = "Wood Axe"
+max_stack = 1
+tool = { kind = "axe", multiplier = 4.0 }
+
+[items.stone_axe]
+name = "Stone Axe"
+max_stack = 1
+tool = { kind = "axe", multiplier = 6.0 }
+
+[items.wooden_pickaxe]
+name = "Wood Pickaxe"
+max_stack = 1
+tool = { kind = "pickaxe", multiplier = 2.5 }
+
+[items.stone_pickaxe]
+name = "Stone Pickaxe"
+max_stack = 1
+tool = { kind = "pickaxe", multiplier = 4.0 }
+
+[items.wooden_shovel]
+name = "Wood Shovel"
+max_stack = 1
+tool = { kind = "shovel", multiplier = 2.5 }
+
+[items.stone_shovel]
+name = "Stone Shovel"
+max_stack = 1
+tool = { kind = "shovel", multiplier = 4.0 }
+
+[items.diaomnd_shovel]
+name = "Diamond Shovel"
+max_stack = 1
+tool = { kind = "shovel", multiplier = 4.0 }
+
+[items.raw_meat]
+name = "Raw meat"
+
+[items.cooked_meat]
+name = "Cook meat"
+
+[items.rotten_meat]
+name = "Rotten meat"
+
+[items.berry]
+name = "Berry"
+
+[items.plank]
+name = "Plank"
+
+[items.stick]
+name = "Stick"
