@@ -1,0 +1,9 @@
+[env]
+# Принудительно скрываем Wayland только для этого проекта.
+# Это заставит игру запускаться через Xwayland (то, что у тебя уже сработало),
+# но не сломает остальную систему.
+WAYLAND_DISPLAY = { value = "", force = true }
+
+# На всякий случай будим NVIDIA для рендера (актуально для Optimus-ноутбуков)
+__NV_PRIME_RENDER_OFFLOAD = "1"
+__GLX_VENDOR_LIBRARY_NAME = "nvidia"
