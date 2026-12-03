@@ -1,12 +1,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use bevy::prelude::*;
+use bevy::{input::mouse::MouseWheel, prelude::*};
 use rand::{Rng, RngExt};
 
 use crate::{
+    building::BuildingState,
     config::{GameConfig, ItemId, SharedConfig, ToolKind, ToolSpec, VoxelType},
+    crafting::CraftingState,
     voxel::{VoxelWorld, voxel_raycast, world_voxel_at},
 };
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MiningSet;
 
 const NEIGHBORS: [IVec3; 6] = [
     IVec3::X,
@@ -63,18 +68,24 @@ struct InventorySlotText {
     index: usize,
 }
 
-#[derive(Component)]
-struct EquippedText;
-
 // ============================================================
 // РЕСУРСЫ ИНВЕНТАРЯ И ОСКОЛКОВ
 // ============================================================
 
-#[derive(Resource)]
+#[derive(Clone, Debug)]
+pub struct ItemStack {
+    pub id: ItemId,
+    pub count: u32,
+    /// Seconds this stack has been in the inventory. Food spoils with age.
+    pub age: f32,
+}
+
+#[derive(Resource, Clone)]
 pub struct Inventory {
-    pub slots: Vec<Option<(ItemId, u32)>>,
+    pub slots: Vec<Option<ItemStack>>,
     pub selected: usize,
     pub hotbar_slots: usize,
+    pub page: usize,
 }
 
 impl Inventory {
@@ -84,6 +95,7 @@ impl Inventory {
             slots,
             selected: 0,
             hotbar_slots: cfg.inventory.hotbar_slots,
+            page: 0,
         };
 
         for starter in &cfg.inventory.starter_items {
@@ -96,13 +108,47 @@ impl Inventory {
     }
 
     pub fn equipped_item(&self) -> Option<&str> {
-        if self.selected >= self.hotbar_slots {
-            return None;
-        }
         self.slots
             .get(self.selected)?
             .as_ref()
-            .map(|(id, _)| id.as_str())
+            .map(|stack| stack.id.as_str())
+    }
+
+    pub fn selected_stack(&self) -> Option<&ItemStack> {
+        self.slots.get(self.selected)?.as_ref()
+    }
+
+    /// Number of one-row pages needed to show the whole inventory.
+    pub fn page_count(&self) -> usize {
+        let hotbar = self.hotbar_slots.max(1);
+        self.slots.len().div_ceil(hotbar).max(1)
+    }
+
+    /// Inventory index shown in a hotbar slot of the current page.
+    pub fn visible_slot(&self, visible: usize) -> usize {
+        self.page * self.hotbar_slots.max(1) + visible
+    }
+
+    /// Select a slot by its position on the current page. `0` is the hand.
+    pub fn select_visible(&mut self, visible: usize) {
+        let index = self.visible_slot(visible);
+        self.selected = if index < self.slots.len() {
+            index
+        } else {
+            self.slots.len()
+        };
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected = self.slots.len();
+    }
+
+    pub fn cycle_page(&mut self, delta: isize) {
+        let pages = self.page_count();
+        if pages <= 1 {
+            return;
+        }
+        self.page = (self.page as isize + delta).rem_euclid(pages as isize) as usize;
     }
 
     pub fn add(&mut self, item_id: &str, mut count: u32, cfg: &GameConfig) -> u32 {
@@ -111,14 +157,18 @@ impl Inventory {
         }
 
         let max_stack = cfg.item_max_stack(item_id);
+        let is_food = cfg.food(item_id).is_some();
 
-        for slot in self.slots.iter_mut().flatten() {
-            if slot.0 == item_id && slot.1 < max_stack {
-                let moved = (max_stack - slot.1).min(count);
-                slot.1 += moved;
-                count -= moved;
-                if count == 0 {
-                    return 0;
+        // Food stacks keep their own age, so fresh and old food never merge.
+        if !is_food {
+            for stack in self.slots.iter_mut().flatten() {
+                if stack.id == item_id && stack.count < max_stack {
+                    let moved = (max_stack - stack.count).min(count);
+                    stack.count += moved;
+                    count -= moved;
+                    if count == 0 {
+                        return 0;
+                    }
                 }
             }
         }
@@ -126,7 +176,11 @@ impl Inventory {
         for slot in &mut self.slots {
             if slot.is_none() {
                 let moved = max_stack.min(count);
-                *slot = Some((item_id.to_string(), moved));
+                *slot = Some(ItemStack {
+                    id: item_id.to_string(),
+                    count: moved,
+                    age: 0.0,
+                });
                 count -= moved;
                 if count == 0 {
                     return 0;
@@ -135,6 +189,71 @@ impl Inventory {
         }
 
         count
+    }
+
+    pub fn count_item(&self, item_id: &str) -> u32 {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|stack| stack.id == item_id)
+            .map(|stack| stack.count)
+            .sum()
+    }
+
+    pub fn can_add_all(&self, items: &[(ItemId, u32)], cfg: &GameConfig) -> bool {
+        let mut copy = self.clone();
+        for (item_id, count) in items {
+            if copy.add(item_id, *count, cfg) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn remove_item(&mut self, item_id: &str, mut count: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if self.count_item(item_id) < count {
+            return false;
+        }
+
+        for slot in &mut self.slots {
+            let Some(stack) = slot else {
+                continue;
+            };
+            if stack.id != item_id {
+                continue;
+            }
+
+            let removed = stack.count.min(count);
+            stack.count -= removed;
+            count -= removed;
+            if stack.count == 0 {
+                *slot = None;
+            }
+            if count == 0 {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Забирает предмет из выбранного слота (используется строительством).
+    pub fn take_selected(&mut self, count: u32) -> Option<ItemId> {
+        let slot = self.slots.get_mut(self.selected)?;
+        let stack = slot.as_mut()?;
+        if stack.count < count {
+            return None;
+        }
+
+        stack.count -= count;
+        let item_id = stack.id.clone();
+        if stack.count == 0 {
+            *slot = None;
+        }
+        Some(item_id)
     }
 }
 
@@ -213,82 +332,81 @@ fn setup_debris_assets(
 }
 
 fn setup_inventory_ui(mut commands: Commands, cfg: Res<SharedConfig>) {
-    let total_slots = cfg.0.inventory.slots;
     let hotbar_slots = cfg.0.inventory.hotbar_slots.max(1);
-    let rows = total_slots.div_ceil(hotbar_slots);
+    let slot_size = 42.0;
 
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
             left: Val::Px(0.0),
             right: Val::Px(0.0),
-            bottom: Val::Px(12.0),
+            bottom: Val::Px(8.0),
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            row_gap: Val::Px(4.0),
+            row_gap: Val::Px(3.0),
             ..default()
         })
         .with_children(|root| {
             root.spawn((
-                Text::new("В руке: ..."),
-                TextFont {
-                    font_size: FontSize::Px(14.0),
-                    ..default()
-                },
-                TextColor(Color::WHITE),
-                // ИСПРАВЛЕНО: инициализация структуры вместо несуществующего new()
-                TextLayout { 
-                    justify: Justify::Center, 
-                    linebreak: LineBreak::WordBoundary 
-                },
-                EquippedText,
-            ));
-
-            root.spawn((
                 Node {
                     display: Display::Grid,
-                    grid_template_columns: RepeatedGridTrack::px(hotbar_slots as u16, 58.0),
-                    grid_template_rows: RepeatedGridTrack::px(rows as u16, 58.0),
-                    row_gap: Val::Px(4.0),
-                    column_gap: Val::Px(4.0),
-                    padding: UiRect::all(Val::Px(6.0)),
-                    border: UiRect::all(Val::Px(2.0)),
-                    border_radius: BorderRadius::all(Val::Px(6.0)),
+                    grid_template_columns: RepeatedGridTrack::px(hotbar_slots as u16, slot_size),
+                    grid_template_rows: RepeatedGridTrack::px(1, slot_size),
+                    row_gap: Val::Px(3.0),
+                    column_gap: Val::Px(3.0),
+                    padding: UiRect::all(Val::Px(4.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(2.0)),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.03, 0.03, 0.03, 0.8)),
-                BorderColor::all(Color::srgba(0.6, 0.6, 0.6, 0.9)),
+                BackgroundColor(Color::srgba(0.05, 0.047, 0.04, 0.88)),
+                BorderColor::all(Color::srgba(0.85, 0.72, 0.50, 0.42)),
+                BoxShadow::new(
+                    Color::srgba(0.0, 0.0, 0.0, 0.45),
+                    Val::Px(0.0),
+                    Val::Px(3.0),
+                    Val::Px(0.0),
+                    Val::Px(8.0),
+                ),
             ))
             .with_children(|panel| {
-                for index in 0..total_slots {
+                for index in 0..hotbar_slots {
                     panel
                         .spawn((
                             Node {
-                                width: Val::Px(58.0),
-                                height: Val::Px(58.0),
+                                width: Val::Px(slot_size),
+                                height: Val::Px(slot_size),
                                 display: Display::Flex,
                                 align_items: AlignItems::Center,
                                 justify_content: JustifyContent::Center,
-                                border: UiRect::all(Val::Px(2.0)),
-                                border_radius: BorderRadius::all(Val::Px(4.0)),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(1.0)),
                                 ..default()
                             },
-                            BackgroundColor(Color::srgba(0.08, 0.08, 0.08, 0.9)),
-                            BorderColor::all(Color::srgba(0.35, 0.35, 0.35, 0.9)),
+                            BackgroundColor(Color::srgba(0.08, 0.07, 0.06, 0.92)),
+                            BorderColor::all(Color::srgba(0.32, 0.28, 0.22, 0.9)),
                             InventorySlot { index },
                         ))
                         .with_children(|slot| {
                             slot.spawn((
                                 Text::new(""),
                                 TextFont {
-                                    font_size: FontSize::Px(11.0),
+                                    font_size: FontSize::Px(8.0),
                                     ..default()
                                 },
                                 TextColor(Color::WHITE),
-                                TextLayout { 
-                                    justify: Justify::Center, 
-                                    linebreak: LineBreak::WordBoundary 
+                                TextLayout {
+                                    justify: Justify::Center,
+                                    linebreak: LineBreak::WordOrCharacter,
+                                },
+                                TextShadow {
+                                    offset: Vec2::new(1.0, 1.0),
+                                    color: Color::srgba(0.0, 0.0, 0.0, 0.8),
+                                },
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    ..default()
                                 },
                                 InventorySlotText { index },
                             ));
@@ -302,7 +420,11 @@ fn setup_inventory_ui(mut commands: Commands, cfg: Res<SharedConfig>) {
 // ЭТАП 1: ДОБЫЧА
 // ============================================================
 
-fn select_hotbar(keyboard: Res<ButtonInput<KeyCode>>, mut inventory: ResMut<Inventory>) {
+fn select_hotbar(
+    crafting: Res<crate::crafting::CraftingState>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut inventory: ResMut<Inventory>,
+) {
     const HOTBAR_KEYS: [KeyCode; 10] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
@@ -316,14 +438,40 @@ fn select_hotbar(keyboard: Res<ButtonInput<KeyCode>>, mut inventory: ResMut<Inve
         KeyCode::Digit0,
     ];
 
+    if crafting.is_menu_open() {
+        return;
+    }
+
     for (index, key) in HOTBAR_KEYS.iter().enumerate() {
         if keyboard.just_pressed(*key) {
-            inventory.selected = if index >= inventory.hotbar_slots {
-                inventory.hotbar_slots
-            } else {
-                index
-            };
+            if index == 9 {
+                inventory.clear_selection();
+            } else if index < inventory.hotbar_slots {
+                inventory.select_visible(index);
+            }
         }
+    }
+}
+
+fn scroll_hotbar(
+    crafting: Res<CraftingState>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut inventory: ResMut<Inventory>,
+) {
+    if crafting.is_menu_open() {
+        return;
+    }
+
+    let mut delta = 0isize;
+    for event in wheel.read() {
+        if event.y > 0.0 {
+            delta -= 1;
+        } else if event.y < 0.0 {
+            delta += 1;
+        }
+    }
+    if delta != 0 {
+        inventory.cycle_page(delta);
     }
 }
 
@@ -345,6 +493,8 @@ fn mine_block(
     >,
     mut world: ResMut<VoxelWorld>,
     mut inventory: ResMut<Inventory>,
+    mut building: ResMut<BuildingState>,
+    crafting: Res<CraftingState>,
     mut tree_damage: ResMut<TreeDamage>,
     debris_assets: Res<DebrisAssets>,
     mut materials: ResMut<Assets<StandardMaterial>>, // ИСПРАВЛЕНО: добавлен дженерик
@@ -356,32 +506,38 @@ fn mine_block(
     else {
         return;
     };
-    
+
     if !mouse.pressed(MouseButton::Left) {
         reset_target(&mut target, &mut visibility);
         return;
     }
-    
+
+    // После мирового крафта клик не должен в ту же секунду начинать добычу.
+    if crafting.blocks_mining() {
+        reset_target(&mut target, &mut visibility);
+        return;
+    }
+
     let Ok(camera) = camera_query.single() else {
         return;
     };
-    
+
     let origin = camera.translation;
     let direction = camera.forward().as_vec3();
     let Some(hit) = voxel_raycast(&world, cfg, origin, direction) else {
         reset_target(&mut target, &mut visibility);
         return;
     };
-    
+
     let block = world_voxel_at(&world, cfg, hit);
     if block == VoxelType::Air {
         reset_target(&mut target, &mut visibility);
         return;
     }
-    
+
     let equipped = inventory.equipped_item().map(str::to_owned);
     let target_changed = !target.active || target.voxel != hit || target.block != Some(block);
-    
+
     if target_changed {
         target.voxel = hit;
         target.block = Some(block);
@@ -391,16 +547,16 @@ fn mine_block(
         overlay_transform.translation = voxel_center(hit, cfg.world.voxel_size);
         *visibility = Visibility::Visible;
     }
-    
-    let mult = tool_damage_multiplier(cfg, block, equipped.as_deref());
-    health.current -= cfg.mining.damage_per_second * mult * time.delta_secs();
-    
+
+    let dps = damage_per_second(cfg, block, equipped.as_deref());
+    health.current -= dps * time.delta_secs();
+
     let fraction = if health.max > 0.0 {
         (health.current / health.max).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    
+
     if let Some(mut material) = materials.get_mut(&material_handle.0) {
         material.base_color = Color::srgba(
             1.0,
@@ -409,20 +565,33 @@ fn mine_block(
             0.25 + 0.25 * (1.0 - fraction),
         );
     }
-    
+
     if health.current <= 0.0 {
         if let Some(block) = target.block {
-            break_cluster(
-                &mut world,
-                &mut inventory,
-                &mut tree_damage,
-                &debris_assets,
-                &mut commands,
-                cfg,
-                hit,
-                block,
-                equipped.as_deref(),
-            );
+            if building.has_structure_at(hit) {
+                break_structure(
+                    &mut world,
+                    &mut inventory,
+                    &debris_assets,
+                    &mut commands,
+                    cfg,
+                    &mut building,
+                    hit,
+                );
+            } else {
+                break_cluster(
+                    &mut world,
+                    &mut inventory,
+                    &building,
+                    &mut tree_damage,
+                    &debris_assets,
+                    &mut commands,
+                    cfg,
+                    hit,
+                    block,
+                    equipped.as_deref(),
+                );
+            }
         }
         reset_target(&mut target, &mut visibility);
         health.current = 0.0;
@@ -445,17 +614,43 @@ fn equipped_tool<'a>(cfg: &'a GameConfig, equipped: Option<&str>) -> Option<&'a 
         .and_then(|def| def.tool.as_ref())
 }
 
-fn tool_damage_multiplier(cfg: &GameConfig, block: VoxelType, equipped: Option<&str>) -> f32 {
-    let Some(voxel_def) = cfg.voxel(block) else {
-        return 1.0;
-    };
+/// HP/сек для конкретного предмета.
+/// База: `tool.damage_per_second` (если задан) иначе `mining.damage_per_second`.
+/// Если предмет «эффективен» для блока — накладывается `tool.multiplier`.
+fn damage_per_second(cfg: &GameConfig, block: VoxelType, equipped: Option<&str>) -> f32 {
+    let base = cfg.mining.damage_per_second;
     let Some(tool) = equipped_tool(cfg, equipped) else {
-        return 1.0;
+        return base;
+    };
+    let item_base = tool.damage_per_second.unwrap_or(base);
+    let Some(voxel_def) = cfg.voxel(block) else {
+        return item_base;
     };
     if voxel_def.effective_tool == Some(tool.kind) {
-        tool.multiplier
+        item_base * tool.multiplier
     } else {
-        1.0
+        item_base
+    }
+}
+
+/// Сколько вокселей предмет ломает за один удар.
+/// Приоритет: `tool.cluster_size` → размер по типу инструмента → общий дефолт.
+fn cluster_size_for(cfg: &GameConfig, block: VoxelType, equipped: Option<&str>) -> usize {
+    let Some(tool) = equipped_tool(cfg, equipped) else {
+        return cfg.mining.default_cluster_size;
+    };
+    if let Some(cs) = tool.cluster_size {
+        return cs;
+    }
+    match (block, tool.kind) {
+        (VoxelType::Wood | VoxelType::HewnWood | VoxelType::Workbench, ToolKind::Axe) => {
+            cfg.mining.axe_cluster_size
+        }
+        (
+            VoxelType::Grass | VoxelType::Dirt | VoxelType::Ash | VoxelType::BloodMoss,
+            ToolKind::Shovel,
+        ) => cfg.mining.shovel_cluster_size,
+        _ => cfg.mining.default_cluster_size,
     }
 }
 
@@ -470,24 +665,26 @@ fn voxel_center(voxel: IVec3, voxel_size: f32) -> Vec3 {
 pub fn find_cluster(
     world: &VoxelWorld,
     cfg: &GameConfig,
+    building: &BuildingState,
     start: IVec3,
     block: VoxelType,
     max_blocks: usize,
-) -> Vec<IVec3> { // ИСПРАВЛЕНО: добавлен дженерик Vec<IVec3>
+) -> Vec<IVec3> {
+    // ИСПРАВЛЕНО: добавлен дженерик Vec<IVec3>
     if block == VoxelType::Air || max_blocks == 0 {
         return Vec::new();
     }
     if world_voxel_at(world, cfg, start) != block {
         return Vec::new();
     }
-    
+
     let mut visited = HashSet::with_capacity(max_blocks * 2);
     let mut queue = VecDeque::with_capacity(max_blocks * 2);
     let mut cluster = Vec::with_capacity(max_blocks);
-    
+
     visited.insert(start);
     queue.push_back(start);
-    
+
     while let Some(voxel) = queue.pop_front() {
         cluster.push(voxel);
         if cluster.len() >= max_blocks {
@@ -495,7 +692,12 @@ pub fn find_cluster(
         }
         for offset in NEIGHBORS {
             let neighbor = voxel + offset;
-            if visited.insert(neighbor) && world_voxel_at(world, cfg, neighbor) == block {
+            // Поставленные игроком постройки не должны попадать в обычный кластер:
+            // у них своя логика снятия и возврата предмета.
+            if visited.insert(neighbor)
+                && !building.has_structure_at(neighbor)
+                && world_voxel_at(world, cfg, neighbor) == block
+            {
                 queue.push_back(neighbor);
             }
         }
@@ -503,10 +705,60 @@ pub fn find_cluster(
     cluster
 }
 
+/// Снимает установленную постройку целиком и возвращает один предмет-основание.
+/// Это не даёт превращать один поставленный блок в десятки блоков при добыче.
+#[allow(clippy::too_many_arguments)]
+fn break_structure(
+    world: &mut VoxelWorld,
+    inventory: &mut Inventory,
+    debris_assets: &DebrisAssets,
+    commands: &mut Commands,
+    cfg: &GameConfig,
+    building: &mut BuildingState,
+    hit: IVec3,
+) {
+    let Some(structure) = building.take_structure_at(hit) else {
+        return;
+    };
+
+    let mut rng = rand::rng();
+    let mut broke_target = false;
+
+    for y in 0..structure.size.y {
+        for x in 0..structure.size.x {
+            for z in 0..structure.size.z {
+                let voxel = structure.base + IVec3::new(x, y, z);
+                if world_voxel_at(world, cfg, voxel) != structure.voxel {
+                    continue;
+                }
+                if !world.remove_voxel(cfg, voxel) {
+                    continue;
+                }
+                if voxel == hit {
+                    broke_target = true;
+                }
+                spawn_debris(
+                    commands,
+                    debris_assets,
+                    cfg,
+                    voxel,
+                    structure.voxel,
+                    &mut rng,
+                );
+            }
+        }
+    }
+
+    if broke_target && structure.item_count > 0 {
+        inventory.add(&structure.item_id, structure.item_count, cfg);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn break_cluster(
     world: &mut VoxelWorld,
     inventory: &mut Inventory,
+    building: &BuildingState,
     tree_damage: &mut TreeDamage,
     debris_assets: &DebrisAssets,
     commands: &mut Commands,
@@ -517,20 +769,13 @@ fn break_cluster(
 ) {
     let tool_kind = equipped_tool(cfg, equipped).map(|t| t.kind);
     let use_axe = tool_kind == Some(ToolKind::Axe);
-    
-    let max_blocks = match (block, tool_kind) {
-        (VoxelType::Wood, Some(ToolKind::Axe)) => cfg.mining.axe_cluster_size,
-        (VoxelType::Grass | VoxelType::Dirt, Some(ToolKind::Shovel)) => {
-            cfg.mining.shovel_cluster_size
-        }
-        _ => cfg.mining.default_cluster_size,
-    };
-    
-    let cluster = find_cluster(world, cfg, start, block, max_blocks);
+    let max_blocks = cluster_size_for(cfg, block, equipped);
+
+    let cluster = find_cluster(world, cfg, building, start, block, max_blocks);
     let mut rng = rand::rng();
     let mut broke_target = false;
     let mut damaged_trees = HashSet::new();
-    
+
     for voxel in cluster {
         if world_voxel_at(world, cfg, voxel) != block {
             continue;
@@ -540,7 +785,7 @@ fn break_cluster(
         } else {
             None
         };
-        
+
         if !world.remove_voxel(cfg, voxel) {
             continue;
         }
@@ -548,18 +793,18 @@ fn break_cluster(
             broke_target = true;
         }
         spawn_debris(commands, debris_assets, cfg, voxel, block, &mut rng);
-        
+
         if let Some(cell) = tree_cell {
             damaged_trees.insert(cell);
         }
     }
-    
+
     if broke_target {
         if let Some(item_id) = block_drop(cfg, block, equipped) {
             inventory.add(item_id, 1, cfg);
         }
     }
-    
+
     for cell in damaged_trees {
         let should_fell = if use_axe {
             true
@@ -568,7 +813,7 @@ fn break_cluster(
             *broken += 1;
             *broken >= cfg.mining.tree_hits_without_axe
         };
-        
+
         if should_fell {
             fell_tree(
                 world,
@@ -609,9 +854,9 @@ fn block_drop<'a>(
     equipped: Option<&str>,
 ) -> Option<&'a str> {
     let voxel_def = cfg.voxel(block)?;
-    let has_effective_tool = equipped_tool(cfg, equipped)
-        .is_some_and(|t| voxel_def.effective_tool == Some(t.kind));
-    
+    let has_effective_tool =
+        equipped_tool(cfg, equipped).is_some_and(|t| voxel_def.effective_tool == Some(t.kind));
+
     if has_effective_tool {
         voxel_def
             .drop_with_tool
@@ -627,7 +872,7 @@ fn spawn_tree_crumble_debris(
     assets: &DebrisAssets,
     cfg: &GameConfig,
     removed: &[(IVec3, VoxelType)],
-    rng: &mut impl Rng, // ИСПРАВЛЕНО: Rng вместо RngExt
+    rng: &mut impl Rng,
 ) {
     let mut budget = cfg.mining.tree_crumble_budget;
     for &(voxel, block) in removed {
@@ -636,7 +881,7 @@ fn spawn_tree_crumble_debris(
         }
         let chance = match block {
             VoxelType::Wood => cfg.mining.tree_wood_debris_chance,
-            VoxelType::Leaves => cfg.mining.tree_leaves_debris_chance,
+            VoxelType::Leaves | VoxelType::BloodLeaves => cfg.mining.tree_leaves_debris_chance,
             _ => 0.1,
         };
         if !rng.random_bool(chance) {
@@ -653,68 +898,66 @@ fn spawn_tree_crumble_debris(
 // ============================================================
 
 fn update_inventory_ui(
-    inventory: Res<Inventory>, // ИСПРАВЛЕНО: добавлен дженерик
-    shared_cfg: Res<SharedConfig>, // ИСПРАВЛЕНО: добавлен дженерик
-    mut texts: Query<
-        (
-            &mut Text,
-            &mut TextColor,
-            Option<&InventorySlotText>,
-            Option<&EquippedText>,
-        ),
-        Or<(With<InventorySlotText>, With<EquippedText>)>, // ИСПРАВЛЕНО: добавлены дженерики
-    >,
-    mut slot_borders: Query<(&InventorySlot, &mut BorderColor)>,
+    inventory: Res<Inventory>,
+    shared_cfg: Res<SharedConfig>,
+    mut texts: Query<(&InventorySlotText, &mut Text, &mut TextColor)>,
+    mut slot_borders: Query<(&InventorySlot, &mut BorderColor, &mut BackgroundColor)>,
 ) {
     let cfg = &shared_cfg.0;
-    for (mut text, mut color, slot_text, equipped) in &mut texts {
-        if let Some(slot_text) = slot_text {
-            let index = slot_text.index;
-            let (label, empty) = match inventory.slots.get(index).and_then(|s| s.as_ref()) {
-                Some((item_id, count)) => {
-                    let display = cfg
-                        .item(item_id)
-                        .map(|d| d.name.as_str())
-                        .unwrap_or(item_id.as_str());
-                    let label = if *count > 1 {
-                        format!("{display}\n{count}")
-                    } else {
-                        display.to_string()
-                    };
-                    (label, false)
-                }
-                None => {
-                    let label = if index < inventory.hotbar_slots {
-                        (index + 1).to_string()
-                    } else {
-                        String::new()
-                    };
-                    (label, true)
-                }
-            };
-            *text = Text::new(label);
-            *color = if empty {
-                TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35))
-            } else {
-                TextColor(Color::WHITE)
-            };
-        } else if equipped.is_some() {
-            let hand = match inventory.equipped_item() {
-                Some(id) => cfg.item(id).map(|d| d.name.as_str()).unwrap_or(id),
-                None => "рука",
-            };
-            *text = Text::new(format!("В руке: {hand}    [1-9] слот · [0] рука"));
-            *color = TextColor(Color::WHITE);
-        }
-    }
-    
-    for (slot, mut border) in &mut slot_borders {
-        let selected = inventory.selected == slot.index;
-        *border = BorderColor::all(if selected {
-            Color::srgb(1.0, 0.8, 0.2)
+    for (slot_text, mut text, mut color) in &mut texts {
+        let index = inventory.visible_slot(slot_text.index);
+        let (label, empty) = match inventory.slots.get(index).and_then(|s| s.as_ref()) {
+            Some(stack) => {
+                let display = cfg
+                    .item(&stack.id)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or(stack.id.as_str());
+                let freshness = cfg
+                    .spoil_seconds(&stack.id)
+                    .map(|seconds| (1.0 - stack.age / seconds).clamp(0.0, 1.0) * 100.0);
+                let label = match (stack.count > 1, freshness) {
+                    (true, Some(percent)) => {
+                        format!("{display}\n{} x {percent:.0}%", stack.count)
+                    }
+                    (false, Some(percent)) => format!("{display}\n{percent:.0}%"),
+                    (true, None) => format!("{display}\n{}", stack.count),
+                    (false, None) => display.to_string(),
+                };
+                (label, false)
+            }
+            None => {
+                let label = if index < inventory.slots.len() {
+                    (slot_text.index + 1).to_string()
+                } else {
+                    String::new()
+                };
+                (label, true)
+            }
+        };
+        *text = Text::new(label);
+        *color = if empty {
+            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35))
         } else {
-            Color::srgba(0.35, 0.35, 0.35, 0.9)
+            TextColor(Color::WHITE)
+        };
+    }
+
+    for (slot, mut border, mut background) in &mut slot_borders {
+        let index = inventory.visible_slot(slot.index);
+        let selected = inventory.selected == index;
+        *border = BorderColor::all(if selected {
+            Color::srgb(1.0, 0.78, 0.28)
+        } else {
+            Color::srgba(0.32, 0.28, 0.22, 0.9)
         });
+        let new_background = if selected {
+            Color::srgba(0.16, 0.13, 0.08, 0.95)
+        } else {
+            Color::srgba(0.08, 0.07, 0.06, 0.92)
+        };
+        if background.0 != new_background {
+            background.0 = new_background;
+        }
     }
 }
 
@@ -722,13 +965,13 @@ fn update_inventory_ui(
 // ЭТАП 4: ОСКОЛКИ
 // ============================================================
 
-fn spawn_debris(
+pub fn spawn_debris(
     commands: &mut Commands,
     assets: &DebrisAssets,
     cfg: &GameConfig,
     voxel: IVec3,
     block: VoxelType,
-    rng: &mut impl Rng, // ИСПРАВЛЕНО: Rng вместо RngExt
+    rng: &mut impl Rng,
 ) {
     let Some(voxel_def) = cfg.voxel(block) else {
         return;
@@ -759,7 +1002,7 @@ fn spawn_debris_pieces(
     let [s_min, s_max] = voxel_def.debris.size;
     let [l_min, l_max] = voxel_def.debris.lifetime;
     let center = voxel_center(voxel, cfg.world.voxel_size);
-    
+
     for _ in 0..count {
         let size: f32 = rng.random_range(s_min..=s_max);
         let lifetime: f32 = rng.random_range(l_min..=l_max);
@@ -796,15 +1039,15 @@ fn spawn_debris_pieces(
 }
 
 fn update_debris(
-    time: Res<Time>, // ИСПРАВЛЕНО: добавлен дженерик
-    shared_cfg: Res<SharedConfig>, // ИСПРАВЛЕНО: добавлен дженерик
+    time: Res<Time>,
+    shared_cfg: Res<SharedConfig>,
     mut commands: Commands,
     mut query: Query<(Entity, &mut Transform, &mut Debris)>,
 ) {
     let dt = time.delta_secs();
     let gravity = shared_cfg.0.mining.debris_gravity;
     let fade_time = shared_cfg.0.mining.debris_fade_time;
-    
+
     for (entity, mut transform, mut debris) in &mut query {
         debris.lifetime -= dt;
         if debris.lifetime <= 0.0 {
@@ -815,7 +1058,7 @@ fn update_debris(
         transform.translation += debris.velocity * dt;
         transform.rotate_local_x(4.0 * dt);
         transform.rotate_local_y(3.0 * dt);
-        
+
         let fade = (debris.lifetime / fade_time).clamp(0.0, 1.0);
         transform.scale = Vec3::splat(debris.size * fade);
     }
@@ -830,6 +1073,7 @@ pub struct MiningPlugin;
 impl Plugin for MiningPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TreeDamage>() // ИСПРАВЛЕНО: синтаксис инициализации ресурса
+            .configure_sets(Update, MiningSet)
             .add_systems(PreStartup, setup_inventory)
             .add_systems(
                 Startup,
@@ -841,7 +1085,74 @@ impl Plugin for MiningPlugin {
             )
             .add_systems(
                 Update,
-                (select_hotbar, mine_block, update_debris, update_inventory_ui),
+                (
+                    scroll_hotbar,
+                    select_hotbar,
+                    mine_block.in_set(MiningSet),
+                    update_debris,
+                    update_inventory_ui,
+                ),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn food_stacks_keep_their_own_age() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let mut inventory = Inventory {
+            slots: vec![None; cfg.inventory.slots],
+            selected: 0,
+            hotbar_slots: cfg.inventory.hotbar_slots,
+            page: 0,
+        };
+
+        inventory.add("raw_meat", 1, &cfg);
+        inventory.add("raw_meat", 1, &cfg);
+        let food_slots: Vec<_> = inventory.slots.iter().flatten().collect();
+        assert_eq!(food_slots.len(), 2);
+        assert_eq!(food_slots[0].age, 0.0);
+
+        inventory.slots[0].as_mut().unwrap().age = 12.0;
+        inventory.add("raw_meat", 1, &cfg);
+        assert_eq!(inventory.slots[0].as_ref().unwrap().age, 12.0);
+        assert_eq!(inventory.slots[1].as_ref().unwrap().age, 0.0);
+    }
+
+    #[test]
+    fn hotbar_pages_cover_the_whole_inventory() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let mut inventory = Inventory {
+            slots: vec![None; cfg.inventory.slots],
+            selected: 0,
+            hotbar_slots: cfg.inventory.hotbar_slots,
+            page: 0,
+        };
+
+        assert_eq!(
+            inventory.page_count(),
+            cfg.inventory.slots.div_ceil(cfg.inventory.hotbar_slots)
+        );
+        assert_eq!(inventory.visible_slot(0), 0);
+
+        inventory.cycle_page(1);
+        assert_eq!(inventory.page, 1);
+        assert_eq!(inventory.visible_slot(0), cfg.inventory.hotbar_slots);
+
+        inventory.select_visible(2);
+        assert_eq!(
+            inventory.selected,
+            cfg.inventory.hotbar_slots + 2,
+            "number keys select slots on the visible page"
+        );
+
+        inventory.clear_selection();
+        assert_eq!(inventory.selected, inventory.slots.len());
+
+        inventory.cycle_page(-2);
+        assert_eq!(inventory.page, inventory.page_count() - 1);
     }
 }

@@ -17,6 +17,10 @@ const COLOR_VARIATION_MIN: f32 = 0.85;
 const COLOR_VARIATION_RANGE: f32 = 0.30;
 const COLOR_HASH_MOD: u32 = 100;
 const HOLE_HASH_SPACE: u64 = 10_000;
+const TERRAIN_MARGIN: i32 = 4;
+const TERRAIN_NOISE_SCALE: f32 = 0.0042;
+const TERRAIN_DETAIL_SCALE: f32 = 0.024;
+const BIOME_SPAWN_RADIUS: f32 = 240.0;
 
 const NEIGHBOR_OFFSETS: [(i32, i32, i32); 6] = [
     (1, 0, 0),
@@ -89,6 +93,7 @@ struct TreeParams {
     crown_offset_x: i32,
     crown_offset_z: i32,
     hole_chance: f32,
+    leaf: Option<VoxelType>,
     seed: u64,
 }
 
@@ -124,9 +129,7 @@ impl Chunk {
     }
 
     fn index(&self, x: i32, y: i32, z: i32) -> usize {
-        x as usize
-            + y as usize * self.chunk_size
-            + z as usize * self.chunk_size * self.chunk_size
+        x as usize + y as usize * self.chunk_size + z as usize * self.chunk_size * self.chunk_size
     }
 
     fn get_local(&self, x: i32, y: i32, z: i32) -> VoxelType {
@@ -191,16 +194,30 @@ fn chunk_origin(key: ChunkKey, chunk_size: i32, voxel_size: f32) -> Vec3 {
     chunk_min(key, chunk_size).as_vec3() * voxel_size
 }
 
-fn surface_chunk_y(cfg: &GameConfig) -> i32 {
-    cfg.world.terrain_height.div_euclid(cfg.world.chunk_size as i32)
+fn terrain_min_y(cfg: &GameConfig) -> i32 {
+    cfg.world.terrain_height
+        - cfg.world.terrain_variation
+        - cfg.world.terrain_detail.ceil() as i32
+        - TERRAIN_MARGIN
 }
 
-fn tree_base_y(cfg: &GameConfig) -> i32 {
-    cfg.world.terrain_height + 1
+fn terrain_max_y(cfg: &GameConfig) -> i32 {
+    cfg.world.terrain_height
+        + cfg.world.terrain_variation
+        + cfg.world.terrain_detail.ceil() as i32
+        + TERRAIN_MARGIN
+}
+
+fn surface_chunk_y(cfg: &GameConfig) -> i32 {
+    terrain_min_y(cfg).div_euclid(cfg.world.chunk_size as i32)
+}
+
+fn tree_base_y(cfg: &GameConfig, x: i32, z: i32) -> i32 {
+    terrain_height_at(cfg, x, z) + 1
 }
 
 fn tree_max_top_y(cfg: &GameConfig) -> i32 {
-    tree_base_y(cfg) + cfg.trees.trunk_height[1] + cfg.trees.crown_radius_y[1] + 1
+    terrain_max_y(cfg) + cfg.trees.trunk_height[1] + cfg.trees.crown_radius_y[1] + 2
 }
 
 fn tree_top_chunk_y(cfg: &GameConfig) -> i32 {
@@ -236,6 +253,127 @@ fn voxel_hash(seed: u64, x: i32, y: i32, z: i32) -> u64 {
     h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 31;
     h
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Biome {
+    DarkForest,
+    BloodFen,
+    AshenWaste,
+}
+
+impl Biome {
+    fn surface(self) -> VoxelType {
+        match self {
+            Biome::DarkForest => VoxelType::Grass,
+            Biome::BloodFen => VoxelType::BloodMoss,
+            Biome::AshenWaste => VoxelType::Ash,
+        }
+    }
+
+    fn leaves(self) -> Option<VoxelType> {
+        match self {
+            Biome::DarkForest => Some(VoxelType::Leaves),
+            Biome::BloodFen => Some(VoxelType::BloodLeaves),
+            // The ashen waste is full of blackened, leafless trunks.
+            Biome::AshenWaste => None,
+        }
+    }
+}
+
+fn smooth01(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value * value * (3.0 - 2.0 * value)
+}
+
+fn noise_unit(seed: u64, x: i32, z: i32) -> f32 {
+    (voxel_hash(seed, x, 0, z) & 0xFF_FFFF) as f32 / 0xFF_FFFF as f32
+}
+
+/// Smooth value noise in `-1..=1`. The low cost makes it suitable for
+/// per-column terrain sampling while still being deterministic per seed.
+fn value_noise(seed: u64, x: f32, z: f32) -> f32 {
+    let x0 = x.floor() as i32;
+    let z0 = z.floor() as i32;
+    let tx = smooth01(x - x0 as f32);
+    let tz = smooth01(z - z0 as f32);
+
+    let a = noise_unit(seed, x0, z0);
+    let b = noise_unit(seed, x0 + 1, z0);
+    let c = noise_unit(seed, x0, z0 + 1);
+    let d = noise_unit(seed, x0 + 1, z0 + 1);
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    (top + (bottom - top) * tz) * 2.0 - 1.0
+}
+
+fn fbm_noise(seed: u64, x: f32, z: f32) -> f32 {
+    value_noise(seed, x, z) * 0.68
+        + value_noise(seed ^ 0xA53C_9E71, x * 2.07 + 13.7, z * 2.07 - 8.3) * 0.32
+}
+
+fn biome_at(cfg: &GameConfig, x: i32, z: i32) -> Biome {
+    if !cfg.biomes.enabled {
+        return Biome::DarkForest;
+    }
+
+    let scale = cfg.biomes.scale as f32;
+    let mut sample = smooth01(
+        (fbm_noise(
+            cfg.world.seed as u64 ^ 0xB10E_51A7,
+            x as f32 * scale,
+            z as f32 * scale,
+        ) + 1.0)
+            * 0.5,
+    ) * 2.0
+        - 1.0;
+
+    // Keep the opening area in the dark forest, then let the other biomes take
+    // over as the player travels. The bias fades over a long distance so the
+    // transition does not look like a hard ring.
+    let spawn_x = cfg.player.spawn_x / cfg.world.voxel_size;
+    let spawn_z = cfg.player.spawn_z / cfg.world.voxel_size;
+    let distance = ((x as f32 - spawn_x).powi(2) + (z as f32 - spawn_z).powi(2)).sqrt();
+    let spawn_bias = 1.0 - smooth01((distance - 60.0) / (BIOME_SPAWN_RADIUS - 60.0));
+    // Blend the sample toward a deep forest value near spawn instead of
+    // merely nudging it, so the opening area is dark forest for any seed.
+    sample = sample * (1.0 - spawn_bias) - 0.35 * spawn_bias;
+
+    if sample <= cfg.biomes.forest_threshold {
+        Biome::DarkForest
+    } else if sample <= cfg.biomes.fen_threshold {
+        Biome::BloodFen
+    } else {
+        Biome::AshenWaste
+    }
+}
+
+fn terrain_height_at(cfg: &GameConfig, x: i32, z: i32) -> i32 {
+    let biome = biome_at(cfg, x, z);
+    let scale = TERRAIN_NOISE_SCALE;
+    let broad = fbm_noise(
+        cfg.world.seed as u64 ^ 0x7E44_1F39,
+        x as f32 * scale,
+        z as f32 * scale,
+    );
+    let detail = value_noise(
+        cfg.world.seed as u64 ^ 0x2C1B_8D53,
+        x as f32 * TERRAIN_DETAIL_SCALE,
+        z as f32 * TERRAIN_DETAIL_SCALE,
+    );
+    let biome_amplitude = match biome {
+        Biome::DarkForest => 0.85,
+        Biome::BloodFen => 0.45,
+        Biome::AshenWaste => 1.30,
+    };
+
+    let base = cfg.world.terrain_height as f32;
+    let height = base
+        + broad * cfg.world.terrain_variation as f32 * biome_amplitude
+        + detail * cfg.world.terrain_detail;
+    height
+        .round()
+        .clamp(terrain_min_y(cfg) as f32, terrain_max_y(cfg) as f32) as i32
 }
 
 struct HashRng {
@@ -313,6 +451,14 @@ impl TreeData {
             return Some(VoxelType::Wood);
         }
 
+        let Some(leaf) = p.leaf else {
+            return None;
+        };
+
+        if p.crown_radius_x <= 0 || p.crown_radius_y <= 0 || p.crown_radius_z <= 0 {
+            return None;
+        }
+
         let center = self.crown_center();
         let dx = (x as f32 - center.x) / p.crown_radius_x as f32;
         let dy = (y as f32 - center.y) / p.crown_radius_y as f32;
@@ -327,7 +473,7 @@ impl TreeData {
             return None;
         }
 
-        Some(VoxelType::Leaves)
+        Some(leaf)
     }
 }
 
@@ -335,10 +481,7 @@ fn tree_for_cell(cfg: &GameConfig, cell_x: i32, cell_z: i32) -> Option<TreeData>
     let seed = tree_cell_seed(cfg.world.seed, cell_x, cell_z);
     let mut rng = HashRng::new(seed);
     let t = &cfg.trees;
-
-    if rng.next_f32() >= t.spawn_chance {
-        return None;
-    }
+    let spawn_roll = rng.next_f32();
 
     let half = t.grid / 2;
     let base_x = cell_x * t.grid + half + rng.range_i32(-t.cell_jitter, t.cell_jitter);
@@ -353,6 +496,17 @@ fn tree_for_cell(cfg: &GameConfig, cell_x: i32, cell_z: i32) -> Option<TreeData>
         return None;
     }
 
+    let biome = biome_at(cfg, base_x, base_z);
+    let factor = match biome {
+        Biome::DarkForest => cfg.biomes.forest_tree_factor,
+        Biome::BloodFen => cfg.biomes.fen_tree_factor,
+        Biome::AshenWaste => cfg.biomes.ash_tree_factor,
+    };
+    let spawn_chance = (t.spawn_chance * factor).clamp(0.0, 1.0);
+    if spawn_roll >= spawn_chance {
+        return None;
+    }
+
     let trunk_height = rng.range_i32(t.trunk_height[0], t.trunk_height[1]);
     let trunk_thickness = rng.range_i32(t.trunk_thickness[0], t.trunk_thickness[1]);
     let crown_radius_x = rng.range_i32(t.crown_radius_x[0], t.crown_radius_x[1]);
@@ -364,7 +518,7 @@ fn tree_for_cell(cfg: &GameConfig, cell_x: i32, cell_z: i32) -> Option<TreeData>
 
     Some(TreeData {
         cell: (cell_x, cell_z),
-        base: IVec3::new(base_x, tree_base_y(cfg), base_z),
+        base: IVec3::new(base_x, tree_base_y(cfg, base_x, base_z), base_z),
         params: TreeParams {
             trunk_height,
             trunk_thickness,
@@ -374,6 +528,7 @@ fn tree_for_cell(cfg: &GameConfig, cell_x: i32, cell_z: i32) -> Option<TreeData>
             crown_offset_x,
             crown_offset_z,
             hole_chance,
+            leaf: biome.leaves(),
             seed,
         },
     })
@@ -381,14 +536,15 @@ fn tree_for_cell(cfg: &GameConfig, cell_x: i32, cell_z: i32) -> Option<TreeData>
 
 fn terrain_voxel(x: i32, y: i32, z: i32, cfg: &GameConfig, perlin: &Perlin) -> VoxelType {
     let w = &cfg.world;
-    let grass_top = w.terrain_height;
+    let biome = biome_at(cfg, x, z);
+    let grass_top = terrain_height_at(cfg, x, z);
     let grass_bottom = grass_top - w.grass_depth;
     let dirt_bottom = grass_bottom - w.dirt_depth;
 
     let base_type = if y > grass_top {
         VoxelType::Air
     } else if y > grass_bottom {
-        VoxelType::Grass
+        biome.surface()
     } else if y > dirt_bottom {
         VoxelType::Dirt
     } else {
@@ -477,7 +633,7 @@ fn add_trees_to_padded(
     let padded_max = min + IVec3::splat(cs_i32);
     let chunk_max = min + IVec3::splat(cs_i32 - 1);
 
-    if padded_max.y < tree_base_y(cfg) || padded_min.y > tree_max_top_y(cfg) {
+    if padded_max.y < terrain_min_y(cfg) || padded_min.y > tree_max_top_y(cfg) {
         return;
     }
 
@@ -574,13 +730,7 @@ fn apply_edits_to_padded(
                     let lx = v.x - min.x;
                     let ly = v.y - min.y;
                     let lz = v.z - min.z;
-                    if lx < -1
-                        || ly < -1
-                        || lz < -1
-                        || lx > cs_i32
-                        || ly > cs_i32
-                        || lz > cs_i32
-                    {
+                    if lx < -1 || ly < -1 || lz < -1 || lx > cs_i32 || ly > cs_i32 || lz > cs_i32 {
                         continue;
                     }
 
@@ -595,10 +745,7 @@ fn apply_edits_to_padded(
 }
 
 fn voxel_linear_rgb(cfg: &GameConfig, voxel: VoxelType) -> [f32; 3] {
-    let srgb = cfg
-        .voxel(voxel)
-        .map(|v| v.color)
-        .unwrap_or([1.0, 1.0, 1.0]);
+    let srgb = cfg.voxel(voxel).map(|v| v.color).unwrap_or([1.0, 1.0, 1.0]);
     let c = Color::srgb(srgb[0], srgb[1], srgb[2]).to_linear();
     [c.red, c.green, c.blue]
 }
@@ -678,9 +825,7 @@ fn mesh_from_padded(
                         }
 
                         let mut width = 1;
-                        while u + width < chunk_size
-                            && mask[u + width + v * chunk_size] == voxel
-                        {
+                        while u + width < chunk_size && mask[u + width + v * chunk_size] == voxel {
                             width += 1;
                         }
 
@@ -861,9 +1006,7 @@ fn key_in_unload_bounds(key: ChunkKey, view: &ViewKey, cfg: &GameConfig) -> bool
     let r = cfg.streaming.unload_radius;
     let dx = key.0 - view.center_x;
     let dz = key.2 - view.center_z;
-    dx * dx + dz * dz <= r * r
-        && key.1 >= view.bottom_y - 1
-        && key.1 <= view.top_y + 1
+    dx * dx + dz * dz <= r * r && key.1 >= view.bottom_y - 1 && key.1 <= view.top_y + 1
 }
 
 fn setup_voxel_world(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
@@ -894,7 +1037,14 @@ fn stream_chunks(
 
     if streaming.last_view != Some(view) {
         streaming.last_view = Some(view);
-        unload_far_chunks(&mut world, &mut streaming, &view, cfg, &mut commands, &mut meshes);
+        unload_far_chunks(
+            &mut world,
+            &mut streaming,
+            &view,
+            cfg,
+            &mut commands,
+            &mut meshes,
+        );
         rebuild_pending(&world, &mut streaming, view, cfg);
     }
 
@@ -920,7 +1070,13 @@ fn stream_chunks(
             continue;
         }
         world.dirty_chunks.remove(&key);
-        schedule_job(&mut commands, &world, &mut streaming, shared_cfg.0.clone(), key);
+        schedule_job(
+            &mut commands,
+            &world,
+            &mut streaming,
+            shared_cfg.0.clone(),
+            key,
+        );
         mesh_budget -= 1;
     }
 
@@ -938,7 +1094,13 @@ fn stream_chunks(
             continue;
         }
 
-        schedule_job(&mut commands, &world, &mut streaming, shared_cfg.0.clone(), key);
+        schedule_job(
+            &mut commands,
+            &world,
+            &mut streaming,
+            shared_cfg.0.clone(),
+            key,
+        );
         gen_budget -= 1;
     }
 }
@@ -1043,7 +1205,9 @@ fn unload_far_chunks(
         world.tree_bases.remove(&cell);
     }
 
-    streaming.pending.retain(|key| key_in_unload_bounds(*key, view, cfg));
+    streaming
+        .pending
+        .retain(|key| key_in_unload_bounds(*key, view, cfg));
 }
 
 fn unload_chunk(
@@ -1194,6 +1358,33 @@ fn spawn_tree_markers(
     }
 }
 
+/// Builds a small flat world for physics tests: three chunks in every
+/// direction around the origin and a solid stone floor at `floor_y`.
+#[cfg(test)]
+pub(crate) fn test_world(cfg: &GameConfig, floor_y: i32) -> VoxelWorld {
+    let cs_i32 = cfg.world.chunk_size as i32;
+    let mut world = VoxelWorld::default();
+
+    for cx in -1..=1 {
+        for cy in -1..=1 {
+            for cz in -1..=1 {
+                let key = (cx, cy, cz);
+                world
+                    .chunks
+                    .insert(key, Box::new(Chunk::new(key, cfg.world.chunk_size)));
+            }
+        }
+    }
+
+    for x in -cs_i32..cs_i32 * 2 {
+        for z in -cs_i32..cs_i32 * 2 {
+            world.set_voxel(cfg, IVec3::new(x, floor_y, z), VoxelType::Stone);
+        }
+    }
+
+    world
+}
+
 impl VoxelWorld {
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -1201,6 +1392,11 @@ impl VoxelWorld {
 
     pub fn voxel_count(&self) -> usize {
         self.chunks.values().map(|chunk| chunk.non_air).sum()
+    }
+
+    pub fn is_voxel_loaded(&self, cfg: &GameConfig, v: IVec3) -> bool {
+        let cs_i32 = cfg.world.chunk_size as i32;
+        self.chunks.contains_key(&chunk_of_voxel(v, cs_i32))
     }
 
     pub fn set_voxel(&mut self, cfg: &GameConfig, v: IVec3, voxel: VoxelType) -> bool {
@@ -1280,9 +1476,7 @@ impl VoxelWorld {
                     };
 
                     let voxel = IVec3::new(x, y, z);
-                    if world_voxel_at(self, cfg, voxel) == kind
-                        && self.remove_voxel(cfg, voxel)
-                    {
+                    if world_voxel_at(self, cfg, voxel) == kind && self.remove_voxel(cfg, voxel) {
                         removed.push((voxel, kind));
                     }
                 }
@@ -1340,20 +1534,29 @@ pub fn generate_mesh(chunk: &Chunk, cfg: &GameConfig, world: &VoxelWorld) -> Mes
     })
 }
 
-pub fn voxel_raycast(
+#[derive(Debug, Clone, Copy)]
+pub struct VoxelRaycastHit {
+    pub voxel: IVec3,
+    /// Нормаль грани, через которую луч вошёл в воксель.
+    /// У нулевого вокселя (камера внутри блока) нормаль равна нулю.
+    pub normal: IVec3,
+}
+
+pub fn voxel_raycast_hit(
     world: &VoxelWorld,
     cfg: &GameConfig,
     origin: Vec3,
     direction: Vec3,
-) -> Option<IVec3> {
+    max_distance: f32,
+) -> Option<VoxelRaycastHit> {
     let vs = cfg.world.voxel_size;
-    let max_distance = cfg.mining.max_distance;
     let dir = direction.normalize_or_zero();
     if dir == Vec3::ZERO {
         return None;
     }
 
     let mut current = (origin / vs).floor().as_ivec3();
+    let mut normal = IVec3::ZERO;
 
     let step_x = if dir.x > 0.0 {
         1
@@ -1420,7 +1623,10 @@ pub fn voxel_raycast(
     let mut distance = 0.0;
     while distance <= max_distance {
         if world_voxel_at(world, cfg, current) != VoxelType::Air {
-            return Some(current);
+            return Some(VoxelRaycastHit {
+                voxel: current,
+                normal,
+            });
         }
 
         if t_max_x <= t_max_y && t_max_x <= t_max_z {
@@ -1428,6 +1634,7 @@ pub fn voxel_raycast(
                 return None;
             }
             current.x += step_x;
+            normal = IVec3::new(-step_x, 0, 0);
             distance = t_max_x;
             t_max_x += t_delta_x;
         } else if t_max_y <= t_max_z {
@@ -1435,6 +1642,7 @@ pub fn voxel_raycast(
                 return None;
             }
             current.y += step_y;
+            normal = IVec3::new(0, -step_y, 0);
             distance = t_max_y;
             t_max_y += t_delta_y;
         } else {
@@ -1442,12 +1650,22 @@ pub fn voxel_raycast(
                 return None;
             }
             current.z += step_z;
+            normal = IVec3::new(0, 0, -step_z);
             distance = t_max_z;
             t_max_z += t_delta_z;
         }
     }
 
     None
+}
+
+pub fn voxel_raycast(
+    world: &VoxelWorld,
+    cfg: &GameConfig,
+    origin: Vec3,
+    direction: Vec3,
+) -> Option<IVec3> {
+    voxel_raycast_hit(world, cfg, origin, direction, cfg.mining.max_distance).map(|hit| hit.voxel)
 }
 
 pub struct VoxelPlugin;
@@ -1460,5 +1678,78 @@ impl Plugin for VoxelPlugin {
             .init_resource::<ChunkStreaming>()
             .add_systems(Startup, setup_voxel_world)
             .add_systems(Update, (poll_chunk_jobs, stream_chunks).chain());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_is_deterministic_and_not_flat() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let a = terrain_height_at(&cfg, 0, 0);
+        let b = terrain_height_at(&cfg, 280, 360);
+
+        assert_eq!(a, terrain_height_at(&cfg, 0, 0));
+        assert_eq!(b, terrain_height_at(&cfg, 280, 360));
+
+        let mut min = i32::MAX;
+        let mut max = i32::MIN;
+        for z in (0..800).step_by(40) {
+            for x in (0..800).step_by(40) {
+                let height = terrain_height_at(&cfg, x, z);
+                min = min.min(height);
+                max = max.max(height);
+            }
+        }
+        assert!(max - min >= 4, "terrain is too flat: {min}..{max}");
+    }
+
+    #[test]
+    fn spawn_is_in_the_dark_forest() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let spawn = IVec3::new(
+            (cfg.player.spawn_x / cfg.world.voxel_size) as i32,
+            0,
+            (cfg.player.spawn_z / cfg.world.voxel_size) as i32,
+        );
+        assert_eq!(biome_at(&cfg, spawn.x, spawn.z), Biome::DarkForest);
+    }
+
+    #[test]
+    fn biome_surfaces_have_voxel_definitions() {
+        let cfg = GameConfig::load("assets/config.toml");
+        for biome in [Biome::DarkForest, Biome::BloodFen, Biome::AshenWaste] {
+            assert!(
+                cfg.voxels.contains_key(&biome.surface()),
+                "missing surface voxel for {biome:?}"
+            );
+            if let Some(leaves) = biome.leaves() {
+                assert!(
+                    cfg.voxels.contains_key(&leaves),
+                    "missing leaves voxel for {biome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tree_bases_follow_the_terrain() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let mut found = 0;
+        for cell_z in 0..24 {
+            for cell_x in 0..24 {
+                let Some(tree) = tree_for_cell(&cfg, cell_x, cell_z) else {
+                    continue;
+                };
+                assert_eq!(
+                    tree.base.y,
+                    terrain_height_at(&cfg, tree.base.x, tree.base.z) + 1
+                );
+                found += 1;
+            }
+        }
+        assert!(found > 0, "no trees generated in the sampled area");
     }
 }

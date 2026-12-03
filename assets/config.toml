@@ -1,119 +1,533 @@
+# ============================================================
+# Game configuration / Конфигурация игры
+# All sizes are in voxels unless stated otherwise.
+# Все размеры указаны в вокселях, если не сказано иное.
+# ============================================================
+
+
+# ------------------------------------------------------------
+# Window / Окно
+# Base resolution of the game window.
+# Базовое разрешение окна игры.
+# ------------------------------------------------------------
 [window]
-width = 1280
+width  = 1280
 height = 720
 
+
+# ------------------------------------------------------------
+# Player / Игрок
+# Movement, mouse sensitivity and spawn point.
+# Движение, чувствительность мыши и точка спавна.
+# ------------------------------------------------------------
 [player]
-move_speed = 10.0
-sensitivity = 0.01
-spawn_x = 2.5
-spawn_y = 6.6
-spawn_z = 12.5
+move_speed         = 10.0   # Units per second / Единиц в секунду
+sensitivity        = 0.01   # Mouse look sensitivity / Чувствительность мыши
+spawn_x            = 2.5    # Spawn position X / Позиция спавна X
+spawn_y            = 10.6    # Spawn position Y / Позиция спавна Y
+spawn_z            = 12.5   # Spawn position Z / Позиция спавна Z
+# Clear terrain around the spawn so the player doesn't get stuck.
+# Расчистить местность вокруг спавна, чтобы игрок не застрял.
 spawn_clear_radius = 4.0
 
+# Physics: gravity, jumping and collision with blocks.
+# Физика: гравитация, прыжок и столкновения с блоками.
+gravity        = 24.0   # Downward acceleration / Ускорение свободного падения
+jump_speed     = 7.5    # Upward jump velocity / Скорость прыжка
+player_radius  = 0.3    # Body half-width / Половина ширины тела
+player_height  = 1.8    # Body height / Высота тела
+eye_height     = 1.6    # Camera height above the feet / Высота камеры от ног
+step_height    = 0.2    # Automatic step-up height / Высота автоматического шага
+max_fall_speed = 50.0   # Terminal fall speed / Максимальная скорость падения
+
+
+# ------------------------------------------------------------
+# World / Мир
+# World generation and lighting.
+# Генерация мира и освещение.
+# ------------------------------------------------------------
 [world]
-seed = 67
-voxel_size = 0.1
-chunk_size = 32
-terrain_height = 50
-grass_depth = 5
-dirt_depth = 15
-cave_scale = 0.05
-cave_threshold = 0.3
-light_illuminance = 7000.0
-light_pitch = -0.8
-light_yaw = 0.5
+seed              = 67       # RNG seed for deterministic generation / Сид ГСЧ
+voxel_size        = 0.1      # Size of one voxel in world units / Размер одного вокселя
+chunk_size        = 32       # Chunk side length in voxels / Размер чанка в вокселях
+terrain_height    = 50       # Base terrain height in voxels / Базовая высота рельефа
+terrain_variation = 16       # Hill height range in voxels / Перепад высот холмов
+terrain_detail    = 3.0      # Small-scale surface roughness / Мелкие неровности
+grass_depth       = 5        # Top layer of grass in voxels / Толщина слоя травы
+dirt_depth        = 15       # Dirt layer below grass / Толщина слоя земли
+cave_scale        = 0.05     # Noise scale for caves / Масштаб шума пещер
+cave_threshold    = 0.3      # Threshold to carve a cave / Порог вырезания пещеры
+light_illuminance = 9000.0   # Max sun intensity / Макс. интенсивность солнца
 
+
+# ------------------------------------------------------------
+# Biomes / Биомы
+# Low-frequency noise selects a biome. The spawn area stays in
+# the dark forest; blood fen and ashen waste lie farther out.
+# Низкочастотный шум выбирает биом. Зона спавна остаётся в
+# тёмном лесу; кровавая топь и пепельные пустоши — дальше.
+# ------------------------------------------------------------
+[biomes]
+enabled             = true
+scale               = 0.02
+forest_threshold    = 0.08
+fen_threshold       = 0.36
+forest_tree_factor  = 1.20
+fen_tree_factor     = 0.90
+ash_tree_factor     = 0.18
+
+
+# ------------------------------------------------------------
+# Atmosphere / Атмосфера
+# Distance fog, drifting ash, mist banks and ambient audio.
+# Дистанционный туман, пепел, клочья мглы и фоновый звук.
+# ------------------------------------------------------------
+[atmosphere]
+enabled         = true
+fog_visibility  = 44.0
+fog_day_color   = [0.22, 0.24, 0.28]
+fog_night_color = [0.045, 0.05, 0.085]
+ambient_volume  = 0.30
+fire_volume     = 0.80
+motes           = 96
+fog_banks       = 14
+fire_particles  = 22
+
+
+# ------------------------------------------------------------
+# Sky / Небо
+# Atmosphere, sun, moon, stars and the day/night cycle.
+# Атмосфера, солнце, луна, звёзды и цикл дня и ночи.
+# ------------------------------------------------------------
+[sky]
+day_length_seconds = 720.0  # Full cycle in seconds / Полный цикл в секундах
+start_time_hours   = 8.0
+moon_illuminance   = 260.0  # Directional moonlight / Направленный лунный свет
+ambient_day        = 55.0   # Ambient fill during the day / Заливка днём
+ambient_night      = 16.0   # Ambient fill at night / Заливка ночью
+star_brightness    = 380.0  # Star field brightness / Яркость звёздного поля
+
+
+# ------------------------------------------------------------
+# Survival needs / Потребности
+# Hunger, body temperature and fatigue.
+# Голод, температура тела и усталость.
+# ------------------------------------------------------------
+[needs]
+enabled                      = true
+max_hunger                   = 100.0
+hunger_per_second            = 0.12   # Idle hunger drain / Голод в покое
+sprint_hunger_multiplier     = 1.8    # Extra drain while sprinting / Расход при беге
+work_hunger_multiplier       = 1.25   # Extra drain while mining / Расход при работе
+max_health                   = 100.0
+health_regen_per_second      = 0.4    # Health restored when fed and warm / Регенерация
+health_regen_hunger_fraction = 0.35   # Hunger needed before healing / Голод для лечения
+starving_damage_per_second   = 1.2    # Damage at zero hunger / Урон при голоде
+cold_damage_per_second       = 0.8    # Damage while freezing / Урон от холода
+max_fatigue                  = 100.0
+fatigue_per_second_moving    = 0.25
+fatigue_per_second_sprinting = 1.4
+fatigue_per_second_working   = 2.0
+fatigue_per_placement        = 1.5
+fatigue_recovery_per_second  = 0.9
+fatigue_speed_penalty        = 0.45   # Speed lost at max fatigue / Штраф скорости
+sprint_multiplier            = 1.6
+sprint_key                   = "Shift"
+eat_key                      = "F"
+day_temperature              = 20.0
+night_temperature            = 5.0
+fire_heat                    = 22.0   # Warmth next to a campfire / Тепло костра
+cold_temperature             = 10.0   # Cold warning threshold / Порог холода
+temperature_response         = 0.15   # How fast body temperature follows / Скорость изменения
+starving_speed_penalty       = 0.35   # Speed lost at zero hunger / Штраф при голоде
+
+
+# ------------------------------------------------------------
+# Food spoilage / Порча еды
+# Food ages while carried; raw meat spoils faster than dried meat.
+# Еда стареет в инвентаре; сырое мясо портится быстрее сушёного.
+# ------------------------------------------------------------
+[spoilage]
+enabled    = true
+spoil_into = "rotten_meat"
+
+[spoilage.seconds]
+raw_meat    = 240.0
+cooked_meat = 900.0
+dried_meat  = 1800.0
+berry       = 1200.0
+
+
+# ------------------------------------------------------------
+# Campfire / Костёр
+# Light, heat, fuel and cooking. A fire is assembled from branches
+# placed on the ground, then kept alive with sticks, logs or coal.
+# Свет, тепло, топливо и готовка. Костёр собирается из веток на земле,
+# затем поддерживается палками, брёвнами или углём.
+# ------------------------------------------------------------
+[campfire]
+enabled             = true
+interact_button     = "left"
+max_distance        = 5.0
+cooldown            = 0.35
+branch_item         = "stick"
+min_branches        = 2
+branch_radius       = 6.0
+branch_burn_seconds = 40.0
+max_fuel_seconds    = 600.0
+size                = [5, 2, 5]
+heat_radius         = 4.0
+light_color         = [1.0, 0.55, 0.20]
+light_intensity     = 1800.0
+light_range         = 10.0
+burnt_voxel         = "Coal"
+
+[[campfire.fuels]]
+item    = "stick"
+seconds = 35.0
+
+[[campfire.fuels]]
+item    = "log"
+seconds = 150.0
+
+[[campfire.fuels]]
+item    = "coal"
+seconds = 300.0
+
+[[campfire.cooking]]
+input  = "raw_meat"
+output = { id = "cooked_meat", count = 1 }
+
+[[campfire.cooking]]
+input  = "cooked_meat"
+output = { id = "dried_meat", count = 1 }
+
+
+# ------------------------------------------------------------
+# Streaming / Стриминг
+# Chunk streaming: load/unload radii and per-frame budgets.
+# Стриминг чанков: радиусы загрузки/выгрузки и бюджеты на кадр.
+# ------------------------------------------------------------
 [streaming]
-load_radius = 12
-unload_radius = 14
-vertical_load_radius = 3
-generations_per_frame = 6
-meshes_per_frame = 6
-max_concurrent_jobs = 24
+load_radius          = 12    # Horizontal load radius in chunks / Горизонтальный радиус загрузки
+unload_radius        = 14    # Horizontal unload radius in chunks / Горизонтальный радиус выгрузки
+vertical_load_radius = 3     # Vertical load radius in chunks / Вертикальный радиус загрузки
+generations_per_frame = 6    # Max terrain generations per frame / Макс. генераций за кадр
+meshes_per_frame     = 6     # Max mesh builds per frame / Макс. построений меша за кадр
+max_concurrent_jobs  = 24    # Worker thread pool size / Размер пула потоков
 
+
+# ------------------------------------------------------------
+# Trees / Деревья
+# Placement grid, trunk and crown dimensions (ranges [min, max]).
+# Сетка размещения, размеры ствола и кроны (диапазоны [мин, макс]).
+# ------------------------------------------------------------
 [trees]
-grid = 40
-cell_jitter = 4
-spawn_chance = 0.35
-trunk_height = [30, 50]
-trunk_thickness = [3, 5]
-crown_radius_x = [8, 16]
-crown_radius_y = [8, 16]
-crown_radius_z = [8, 16]
-crown_offset_x = [-2, 2]
-crown_offset_z = [-2, 2]
-hole_chance = [0.05, 0.20]
+grid            = 40         # Cell size of the placement grid / Размер ячейки сетки
+cell_jitter     = 4          # Random offset inside a cell / Случайное смещение в ячейке
+spawn_chance    = 0.35       # Chance to spawn a tree per cell / Шанс спавна дерева
+trunk_height    = [30, 50]   # Trunk height range / Диапазон высоты ствола
+trunk_thickness = [3, 5]     # Trunk radius range / Диапазон толщины ствола
+crown_radius_x  = [8, 16]    # Crown radius X range / Диапазон радиуса кроны X
+crown_radius_y  = [8, 16]    # Crown radius Y range / Диапазон радиуса кроны Y
+crown_radius_z  = [8, 16]    # Crown radius Z range / Диапазон радиуса кроны Z
+crown_offset_x  = [-2, 2]    # Crown offset X range / Диапазон смещения кроны X
+crown_offset_z  = [-2, 2]    # Crown offset Z range / Диапазон смещения кроны Z
+# Probability of holes in the crown: [min, max].
+# Вероятность прорех в кроне: [мин, макс].
+hole_chance     = [0.05, 0.20]
 
+
+# ------------------------------------------------------------
+# Mining / Добыча
+# Damage, reach distance, destruction clusters and debris.
+# Урон, дистанция, кластеры разрушения и осколки.
+# ------------------------------------------------------------
 [mining]
-damage_per_second = 2.0
-max_distance = 5.0
-default_cluster_size = 8
-shovel_cluster_size = 40
-axe_cluster_size = 1
-tree_hits_without_axe = 2
-debris_gravity = 2.5
-debris_fade_time = 0.25
-overlay_scale = 1.04
-tree_crumble_budget = 120
-tree_wood_debris_chance = 0.5
-tree_leaves_debris_chance = 0.015
+damage_per_second       = 2.0    # Base mining DPS / Базовый урон добычи в сек
+max_distance            = 5.0    # Max reach distance / Максимальная дистанция
+default_cluster_size    = 8      # Default cluster radius / Радиус кластера по умолчанию
+shovel_cluster_size     = 40     # Shovel cluster radius / Радиус кластера лопаты
+axe_cluster_size        = 1      # Axe cluster radius / Радиус кластера топора
+# Hits needed to break wood without an axe.
+# Ударов по дереву без топора.
+tree_hits_without_axe   = 2
+debris_gravity          = 2.5    # Debris fall acceleration / Ускорение падения осколков
+debris_fade_time        = 0.25   # Debris fade-out duration / Время исчезновения осколков
+overlay_scale           = 1.04   # Mining overlay scale / Масштаб оверлея добычи
+# Max voxels processed when a tree collapses.
+# Максимум вокселей, обрабатываемых при обрушении дерева.
+tree_crumble_budget     = 120
+tree_wood_debris_chance = 0.5    # Chance for wood debris / Шанс осколков древесины
+tree_leaves_debris_chance = 0.015 # Chance for leaves debris / Шанс осколков листвы
 
-# Настройки вокселей: HP, цвет [R, G, B], какой инструмент эффективен и что выпадает
+
+# ------------------------------------------------------------
+# Building / Строительство
+# RMB places the selected item, a translucent highlight shows the spot.
+# ПКМ ставит выбранный предмет, полупрозрачная подсветка показывает место.
+# ------------------------------------------------------------
+[building]
+enabled                = true    # Enable building system / Включить систему строительства
+max_distance           = 7.0     # Max placement distance / Максимальная дистанция установки
+place_button           = "right" # Button to place / Кнопка установки
+place_cooldown         = 0.20    # Cooldown between placements / Задержка между установками
+# Keep placing while the button is held.
+# Продолжать установку при удержании кнопки.
+place_on_hold          = true
+rotate_key             = "R"     # Key to rotate the preview / Клавиша поворота превью
+rotate_step_degrees    = 90      # Rotation step in degrees / Шаг поворота в градусах
+auto_orient            = true    # Auto-align to surface / Автоориентация по поверхности
+consume_items          = true    # Consume items from inventory / Тратить предметы из инвентаря
+consume_per_placement  = 1       # Items consumed per placement / Предметов за одну установку
+max_voxels_per_placement = 1024  # Max voxels per placement / Макс. вокселей за одну установку
+snap_stacking          = true    # Snap to adjacent blocks / Привязка к соседним блокам
+# Don't place blocks inside the player.
+# Не ставить блоки внутрь игрока.
+avoid_camera           = true
+preview_scale          = 1.02    # Preview size multiplier / Множитель размера превью
+preview_valid_color    = [0.25, 1.0, 0.45, 0.35]  # RGBA when placement is valid / RGBA при валидной установке
+preview_invalid_color  = [1.0, 0.20, 0.15, 0.35]  # RGBA when placement is invalid / RGBA при невалидной установке
+
+
+# ------------------------------------------------------------
+# Crafting / Крафт
+# Workbench, sharpening and tool assembly.
+# Верстак, заточка камня и сборка инструментов.
+# ------------------------------------------------------------
+[crafting]
+enabled         = true     # Enable crafting system / Включить систему крафта
+interact_button = "left"   # Button to interact with workbench / Кнопка взаимодействия
+max_distance    = 6.0      # Max interact distance / Максимальная дистанция взаимодействия
+cooldown        = 0.3      # Cooldown between crafts / Задержка между крафтами
+
+# Turning a placed log into a workbench item with an axe.
+# Превращение поставленного бревна в предмет верстака топором.
+workbench_from_item  = "log"
+workbench_with_tool  = "axe"
+workbench_into_item  = "workbench"
+workbench_into_count = 1
+
+stick_item = "stick"       # Item used as a branch / Предмет, используемый как ветка
+
+# Hewing changes the look of a placed log only. It produces no item.
+# Обтёсывание меняет только вид поставленного бревна и не даёт предмет.
+[crafting.hewing]
+enabled    = true
+input_item = "log"
+tool       = "axe"
+into_voxel = "HewnWood"
+button     = "right"       # RMB hews a placed log / ПКМ обтёсывает бревно
+
+
+# ------------------------------------------------------------
+# Tool menu at the workbench / Меню инструментов на верстаке
+# ------------------------------------------------------------
+[[crafting.tool_menu]]
+name   = "Wooden axe"
+output = { id = "wooden_axe", count = 1 }
+
+[[crafting.tool_menu]]
+name   = "Wooden pickaxe"
+output = { id = "wooden_pickaxe", count = 1 }
+
+[[crafting.tool_menu]]
+name   = "Wooden shovel"
+output = { id = "wooden_shovel", count = 1 }
+
+
+# ------------------------------------------------------------
+# Stone sharpening / Заточка камня
+# Strike a held stone with another stone.
+# Удар камнем по камню в руке.
+# ------------------------------------------------------------
+[crafting.sharpening]
+enabled      = true        # Enable sharpening / Включить заточку
+input_item   = "stone"     # Item placed on ground / Предмет, кладётся на землю
+held_item    = "stone"     # Item held in hand / Предмет в руке
+output       = { id = "sharpened_stone", count = 1 }
+consume_held = true        # Consume the held stone / Тратить камень в руке
+
+
+# ------------------------------------------------------------
+# Assemblies / Сборки
+# Stone tools from sticks and sharpened stone.
+# Каменные инструменты из палок и заточенного камня.
+# ------------------------------------------------------------
+[[crafting.assemblies]]
+name    = "Stone axe"
+inputs  = [
+    { id = "stick",           count = 2 },
+    { id = "sharpened_stone", count = 1 },
+]
+output  = { id = "stone_axe", count = 1 }
+
+[[crafting.assemblies]]
+name    = "Stone pickaxe"
+inputs  = [
+    { id = "stick",           count = 3 },
+    { id = "sharpened_stone", count = 2 },
+]
+output  = { id = "stone_pickaxe", count = 1 }
+
+[[crafting.assemblies]]
+name    = "Stone shovel"
+inputs  = [
+    { id = "stick",           count = 1 },
+    { id = "sharpened_stone", count = 1 },
+]
+output  = { id = "stone_shovel", count = 1 }
+
+
+# ------------------------------------------------------------
+# Voxels / Воксели
+# HP, color [R, G, B], effective tool and drops.
+# HP, цвет [R, G, B], эффективный инструмент и дроп.
+# ------------------------------------------------------------
 [voxels.Grass]
-hp = 2.5
-color = [0.30, 0.60, 0.20]
+hp             = 2.5
+color          = [0.30, 0.60, 0.20]
 effective_tool = "shovel"
-drop_default = "dirt"
-debris = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+drop_default   = "dirt"
+debris         = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
 
 [voxels.Dirt]
-hp = 3.0
-color = [0.45, 0.30, 0.15]
+hp             = 3.0
+color          = [0.45, 0.30, 0.15]
 effective_tool = "shovel"
-drop_default = "dirt"
-debris = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+drop_default   = "dirt"
+debris         = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
 
 [voxels.Stone]
-hp = 8.0
-color = [0.50, 0.50, 0.50]
+hp             = 8.0
+color          = [0.50, 0.50, 0.50]
 effective_tool = "pickaxe"
-drop_default = "stone"
-debris = { count = [1, 1], size = [0.07, 0.10], lifetime = [0.8, 1.2] }
-
-[voxels.Wood]
-hp = 6.0
-color = [0.40, 0.25, 0.10]
-effective_tool = "axe"
-drop_default = "stick"
-drop_with_tool = "log"
-debris = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+drop_default   = "stone"
+debris         = { count = [1, 1], size = [0.07, 0.10], lifetime = [0.8, 1.2] }
 
 [voxels.Leaves]
-hp = 1.5
-color = [0.10, 0.50, 0.10]
+hp     = 1.5
+color  = [0.10, 0.50, 0.10]
 debris = { count = [1, 1], size = [0.04, 0.07], lifetime = [0.6, 1.0] }
 
-# Настройки инвентаря и стартовых предметов
+# Ashen waste surface: dry grey dust and blackened ground.
+# Поверхность пепельных пустошей: серая пыль и обугленная земля.
+[voxels.Ash]
+hp             = 1.2
+color          = [0.30, 0.28, 0.26]
+effective_tool = "shovel"
+drop_default   = "dirt"
+debris         = { count = [1, 1], size = [0.04, 0.07], lifetime = [0.5, 0.9] }
+
+# Blood fen moss and its dark crimson canopy.
+# Мох кровавой топи и его тёмно-багровая крона.
+[voxels.BloodMoss]
+hp             = 2.0
+color          = [0.36, 0.07, 0.09]
+effective_tool = "shovel"
+drop_default   = "dirt"
+debris         = { count = [1, 1], size = [0.04, 0.07], lifetime = [0.6, 1.0] }
+
+[voxels.BloodLeaves]
+hp     = 1.5
+color  = [0.42, 0.05, 0.07]
+debris = { count = [1, 1], size = [0.04, 0.07], lifetime = [0.6, 1.0] }
+
+# Without an axe you get sticks, with an axe — a log.
+# Без топора падают палки, с топором — бревно.
+[voxels.Wood]
+hp             = 6.0
+color          = [0.40, 0.25, 0.10]
+effective_tool = "axe"
+drop_default   = "stick"
+drop_with_tool = "log"
+debris         = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+
+# Hewn wood is only a lighter visual variant of a placed log.
+# It keeps the log item and can be hewn back into a workbench with LMB.
+[voxels.HewnWood]
+hp             = 6.0
+color          = [0.62, 0.45, 0.24]
+effective_tool = "axe"
+drop_default   = "log"
+drop_with_tool = "log"
+debris         = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+
+[voxels.Workbench]
+hp             = 40.0
+color          = [0.55, 0.38, 0.18]
+effective_tool = "axe"
+drop_default   = "workbench"
+drop_with_tool = "workbench"
+debris         = { count = [1, 2], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+
+[voxels.SharpStone]
+hp             = 4.0
+color          = [0.68, 0.68, 0.74]
+effective_tool = "pickaxe"
+drop_default   = "sharpened_stone"
+drop_with_tool = "sharpened_stone"
+debris         = { count = [1, 1], size = [0.05, 0.08], lifetime = [0.7, 1.1] }
+
+# Campfire blocks turn into Coal after the fire burns out.
+# Блоки костра превращаются в уголь, когда огонь гаснет.
+[voxels.Campfire]
+hp     = 2.0
+color  = [1.0, 0.45, 0.08]
+debris = { count = [1, 1], size = [0.04, 0.07], lifetime = [0.4, 0.8] }
+
+[voxels.Coal]
+hp             = 5.0
+color          = [0.10, 0.10, 0.12]
+effective_tool = "pickaxe"
+drop_default   = "coal"
+drop_with_tool = "coal"
+debris         = { count = [1, 1], size = [0.04, 0.07], lifetime = [0.6, 1.0] }
+
+
+# ------------------------------------------------------------
+# Inventory / Инвентарь
+# Settings and starting items.
+# Настройки и стартовые предметы.
+# ------------------------------------------------------------
 [inventory]
-slots = 27
-hotbar_slots = 9
-default_max_stack = 64
-starter_items = [
-    { id = "wooden_axe", count = 1 },
+slots             = 27     # Total inventory slots / Всего слотов
+hotbar_slots      = 9      # Hotbar slots / Слотов в хотбаре
+default_max_stack = 64     # Default max stack size / Макс. размер стака по умолчанию
+starter_items     = [
+    { id = "wooden_axe",     count = 1 },
     { id = "wooden_pickaxe", count = 1 },
-    { id = "wooden_shovel", count = 1 },
-    { id = "diaomnd_shovel", count = 1 }
+    { id = "wooden_shovel",  count = 1 },
+    { id = "log",            count = 8 },
+    { id = "stick",          count = 6 },
+    { id = "raw_meat",       count = 2 },
+    { id = "dried_meat",     count = 2 },
+    { id = "berry",          count = 4 },
 ]
 
-# Реестр предметов: чтобы добавить новый предмет, просто допишите секцию [items.<id>]
+
+# ------------------------------------------------------------
+# Items / Предметы
+# To add a new item, append an [items.<id>] section.
+# Чтобы добавить новый предмет, допишите секцию [items.<id>].
+#
+# place = what gets placed into the world and at what size.
+# place = что и каким размером ставится в мир.
+# size  = [length, height, width] in voxels.
+# size  = [длина, высота, ширина] в вокселях.
+# ------------------------------------------------------------
+
 [items.log]
-name = "Log"
+name  = "Log"
+place = { voxel = "Wood", size = [30, 4, 4], auto_orient = true, rotate = true }
 
 [items.dirt]
-name = "Dirt"
+name  = "Dirt"
+place = { voxel = "Dirt", size = [4, 4, 4] }
 
 [items.stone]
-name = "Stone"
+name  = "Stone"
+place = { voxel = "Stone", size = [3, 3, 3] }
 
 [items.sand]
 name = "Sand"
@@ -121,55 +535,98 @@ name = "Sand"
 [items.copper]
 name = "Copper"
 
+
+# ------------------------------------------------------------
+# Tools / Инструменты
+# kind              — tool type (axe / pickaxe / shovel).
+# multiplier        — damage multiplier vs. base DPS.
+# damage_per_second — effective DPS.
+# cluster_size      — voxels destroyed per hit.
+#
+# kind              — тип инструмента (axe / pickaxe / shovel).
+# multiplier        — множитель урона к базовому DPS.
+# damage_per_second — эффективный DPS.
+# cluster_size      — вокселей разрушается за удар.
+# ------------------------------------------------------------
+
 [items.wooden_axe]
-name = "Wood Axe"
+name      = "Wooden axe"
 max_stack = 1
-tool = { kind = "axe", multiplier = 4.0 }
+tool      = { kind = "axe", multiplier = 4.0, damage_per_second = 3.0, cluster_size = 1 }
 
 [items.stone_axe]
-name = "Stone Axe"
+name      = "Stone axe"
 max_stack = 1
-tool = { kind = "axe", multiplier = 6.0 }
+tool      = { kind = "axe", multiplier = 6.0, damage_per_second = 4.5, cluster_size = 3 }
 
 [items.wooden_pickaxe]
-name = "Wood Pickaxe"
+name      = "Wooden pickaxe"
 max_stack = 1
-tool = { kind = "pickaxe", multiplier = 2.5 }
+tool      = { kind = "pickaxe", multiplier = 2.5, damage_per_second = 3.0, cluster_size = 2 }
 
 [items.stone_pickaxe]
-name = "Stone Pickaxe"
+name      = "Stone pickaxe"
 max_stack = 1
-tool = { kind = "pickaxe", multiplier = 4.0 }
+tool      = { kind = "pickaxe", multiplier = 4.0, damage_per_second = 4.5, cluster_size = 4 }
 
 [items.wooden_shovel]
-name = "Wood Shovel"
+name      = "Wooden shovel"
 max_stack = 1
-tool = { kind = "shovel", multiplier = 2.5 }
+tool      = { kind = "shovel", multiplier = 2.5, damage_per_second = 3.0, cluster_size = 10 }
 
 [items.stone_shovel]
-name = "Stone Shovel"
+name      = "Stone shovel"
 max_stack = 1
-tool = { kind = "shovel", multiplier = 4.0 }
+tool      = { kind = "shovel", multiplier = 4.0, damage_per_second = 4.5, cluster_size = 20 }
 
-[items.diaomnd_shovel]
-name = "Diamond Shovel"
+[items.diamond_shovel]
+name      = "Diamond shovel"
 max_stack = 1
-tool = { kind = "shovel", multiplier = 4.0 }
+tool      = { kind = "shovel", multiplier = 6.0, damage_per_second = 7.0, cluster_size = 40 }
 
+
+# ------------------------------------------------------------
+# Food / Еда
+# ------------------------------------------------------------
 [items.raw_meat]
 name = "Raw meat"
+food = { hunger = 18.0 }
 
 [items.cooked_meat]
-name = "Cook meat"
+name = "Cooked meat"
+food = { hunger = 30.0 }
+
+[items.dried_meat]
+name = "Dried meat"
+food = { hunger = 26.0 }
 
 [items.rotten_meat]
 name = "Rotten meat"
 
 [items.berry]
 name = "Berry"
+food = { hunger = 8.0 }
 
-[items.plank]
-name = "Plank"
+
+# ------------------------------------------------------------
+# Fuel / Топливо
+# ------------------------------------------------------------
+[items.coal]
+name = "Coal"
+
+
+# ------------------------------------------------------------
+# Building materials / Строительные материалы
+# ------------------------------------------------------------
+[items.sharpened_stone]
+name  = "Sharpened stone"
+place = { voxel = "SharpStone", size = [1, 1, 1] }
 
 [items.stick]
-name = "Stick"
+name  = "Stick"
+place = { voxel = "Wood", size = [5, 1, 1], auto_orient = true, rotate = true }
+
+[items.workbench]
+name      = "Workbench"
+max_stack = 1
+place     = { voxel = "Workbench", size = [10, 4, 10] }
