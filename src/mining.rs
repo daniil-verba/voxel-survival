@@ -7,6 +7,9 @@ use crate::{
     building::BuildingState,
     config::{GameConfig, ItemId, SharedConfig, ToolKind, ToolSpec, VoxelType},
     crafting::CraftingState,
+    game_menu::PauseState,
+    i18n::{Localization, item_name},
+    mobs::MobAim,
     voxel::{VoxelWorld, voxel_raycast, world_voxel_at},
 };
 
@@ -333,7 +336,9 @@ fn setup_debris_assets(
 
 fn setup_inventory_ui(mut commands: Commands, cfg: Res<SharedConfig>) {
     let hotbar_slots = cfg.0.inventory.hotbar_slots.max(1);
-    let slot_size = 42.0;
+    // Wide enough for the longer Russian item names without breaking words
+    // in the middle; English labels also gain some breathing room.
+    let slot_size = 50.0;
 
     commands
         .spawn(Node {
@@ -422,6 +427,7 @@ fn setup_inventory_ui(mut commands: Commands, cfg: Res<SharedConfig>) {
 
 fn select_hotbar(
     crafting: Res<crate::crafting::CraftingState>,
+    pause: Res<PauseState>,
     keyboard: Res<ButtonInput<KeyCode>>,
     mut inventory: ResMut<Inventory>,
 ) {
@@ -438,7 +444,7 @@ fn select_hotbar(
         KeyCode::Digit0,
     ];
 
-    if crafting.is_menu_open() {
+    if crafting.is_menu_open() || pause.open {
         return;
     }
 
@@ -455,15 +461,16 @@ fn select_hotbar(
 
 fn scroll_hotbar(
     crafting: Res<CraftingState>,
+    pause: Res<PauseState>,
     mut wheel: MessageReader<MouseWheel>,
     mut inventory: ResMut<Inventory>,
 ) {
-    if crafting.is_menu_open() {
-        return;
-    }
-
+    let blocked = crafting.is_menu_open() || pause.open;
     let mut delta = 0isize;
     for event in wheel.read() {
+        if blocked {
+            continue;
+        }
         if event.y > 0.0 {
             delta -= 1;
         } else if event.y < 0.0 {
@@ -480,6 +487,8 @@ fn mine_block(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     shared_cfg: Res<SharedConfig>,
+    pause: Res<PauseState>,
+    mob_aim: Res<MobAim>,
     camera_query: Query<&Transform, (With<Camera3d>, Without<MiningOverlay>)>,
     mut overlay_query: Query<
         (
@@ -507,7 +516,13 @@ fn mine_block(
         return;
     };
 
-    if !mouse.pressed(MouseButton::Left) {
+    if !mouse.pressed(MouseButton::Left) || pause.open {
+        reset_target(&mut target, &mut visibility);
+        return;
+    }
+
+    // Animals under the crosshair take priority over the block behind them.
+    if mob_aim.blocks_mining {
         reset_target(&mut target, &mut visibility);
         return;
     }
@@ -900,6 +915,7 @@ fn spawn_tree_crumble_debris(
 fn update_inventory_ui(
     inventory: Res<Inventory>,
     shared_cfg: Res<SharedConfig>,
+    localization: Res<Localization>,
     mut texts: Query<(&InventorySlotText, &mut Text, &mut TextColor)>,
     mut slot_borders: Query<(&InventorySlot, &mut BorderColor, &mut BackgroundColor)>,
 ) {
@@ -908,10 +924,11 @@ fn update_inventory_ui(
         let index = inventory.visible_slot(slot_text.index);
         let (label, empty) = match inventory.slots.get(index).and_then(|s| s.as_ref()) {
             Some(stack) => {
-                let display = cfg
+                let authored = cfg
                     .item(&stack.id)
                     .map(|d| d.name.as_str())
                     .unwrap_or(stack.id.as_str());
+                let display = item_name(localization.language, &stack.id, authored);
                 let freshness = cfg
                     .spoil_seconds(&stack.id)
                     .map(|seconds| (1.0 - stack.age / seconds).clamp(0.0, 1.0) * 100.0);

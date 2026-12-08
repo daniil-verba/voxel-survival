@@ -1540,6 +1540,8 @@ pub struct VoxelRaycastHit {
     /// Нормаль грани, через которую луч вошёл в воксель.
     /// У нулевого вокселя (камера внутри блока) нормаль равна нулю.
     pub normal: IVec3,
+    /// Distance from the ray origin to the hit face.
+    pub distance: f32,
 }
 
 pub fn voxel_raycast_hit(
@@ -1626,6 +1628,7 @@ pub fn voxel_raycast_hit(
             return Some(VoxelRaycastHit {
                 voxel: current,
                 normal,
+                distance,
             });
         }
 

@@ -103,6 +103,22 @@ pub struct WindowCfg {
     pub height: u32,
 }
 
+/// Launcher and in-game interface preferences.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct UiCfg {
+    /// `"en"` or `"ru"`.
+    pub language: String,
+}
+
+impl Default for UiCfg {
+    fn default() -> Self {
+        Self {
+            language: "en".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlayerCfg {
     pub move_speed: f32,
@@ -203,6 +219,45 @@ impl Default for BiomesCfg {
             forest_tree_factor: 1.2,
             fen_tree_factor: 0.9,
             ash_tree_factor: 0.18,
+        }
+    }
+}
+
+/// Passive animals that wander the surface.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MobsCfg {
+    pub enabled: bool,
+    /// Maximum number of animals alive at once.
+    pub max_count: usize,
+    /// Seconds between spawn attempts.
+    pub spawn_interval: f32,
+    /// Closest spawn distance from the player, in world units.
+    pub spawn_min_distance: f32,
+    /// Farthest spawn distance from the player, in world units.
+    pub spawn_max_distance: f32,
+    /// Animals farther away than this are removed.
+    pub despawn_distance: f32,
+    /// Base wandering speed, in units per second.
+    pub walk_speed: f32,
+    /// Speed while running from the player.
+    pub flee_speed: f32,
+    /// Damage dealt by one player strike.
+    pub attack_damage: f32,
+}
+
+impl Default for MobsCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_count: 8,
+            spawn_interval: 0.9,
+            spawn_min_distance: 10.0,
+            spawn_max_distance: 28.0,
+            despawn_distance: 52.0,
+            walk_speed: 1.15,
+            flee_speed: 3.4,
+            attack_damage: 4.0,
         }
     }
 }
@@ -602,6 +657,8 @@ impl Default for CampfireCfg {
 
 #[derive(Resource, Debug, Clone, Deserialize)]
 pub struct GameConfig {
+    #[serde(default)]
+    pub ui: UiCfg,
     pub window: WindowCfg,
     pub player: PlayerCfg,
     pub world: WorldCfg,
@@ -611,6 +668,8 @@ pub struct GameConfig {
     pub biomes: BiomesCfg,
     #[serde(default)]
     pub atmosphere: AtmosphereCfg,
+    #[serde(default)]
+    pub mobs: MobsCfg,
     #[serde(default)]
     pub needs: NeedsCfg,
     #[serde(default)]
@@ -651,6 +710,8 @@ impl GameConfig {
 
     /// Checks references that would otherwise fail silently at runtime.
     pub fn validate(&self) -> Result<(), String> {
+        crate::i18n::Language::from_config(&self.ui.language)?;
+
         let p = &self.player;
         if p.gravity <= 0.0 {
             return Err("Player gravity must be positive".to_string());
@@ -734,6 +795,28 @@ impl GameConfig {
             if atmosphere.motes > 512 || atmosphere.fog_banks > 64 || atmosphere.fire_particles > 64
             {
                 return Err("Too many atmosphere particles".to_string());
+            }
+        }
+
+        let mobs = &self.mobs;
+        if mobs.enabled {
+            if mobs.max_count == 0 || mobs.max_count > 64 {
+                return Err("Mob count must be between 1 and 64".to_string());
+            }
+            if mobs.spawn_interval <= 0.0 {
+                return Err("Mob spawn interval must be positive".to_string());
+            }
+            if mobs.spawn_min_distance < 0.0 || mobs.spawn_max_distance <= mobs.spawn_min_distance {
+                return Err("Mob spawn distances are out of order".to_string());
+            }
+            if mobs.despawn_distance <= mobs.spawn_max_distance {
+                return Err("Mob despawn distance must exceed the spawn distance".to_string());
+            }
+            if mobs.walk_speed <= 0.0 || mobs.flee_speed <= 0.0 {
+                return Err("Mob speeds must be positive".to_string());
+            }
+            if mobs.attack_damage <= 0.0 {
+                return Err("Mob attack damage must be positive".to_string());
             }
         }
 
@@ -1079,6 +1162,17 @@ mod tests {
     }
 
     #[test]
+    fn config_file_parses_mobs() {
+        let cfg = GameConfig::load("assets/config.toml");
+
+        assert!(cfg.mobs.enabled);
+        assert!(cfg.mobs.max_count > 0);
+        assert!(cfg.items.contains_key("raw_meat"));
+        assert!(cfg.mobs.spawn_max_distance > cfg.mobs.spawn_min_distance);
+        assert!(cfg.mobs.despawn_distance > cfg.mobs.spawn_max_distance);
+    }
+
+    #[test]
     fn crafting_references_known_and_placeable_items() {
         let cfg = GameConfig::load("assets/config.toml");
         let crafting = &cfg.crafting;
@@ -1197,6 +1291,55 @@ mod tests {
         assert_eq!(sky.day_length_seconds, 42.0);
         assert_eq!(sky.start_time_hours, defaults.start_time_hours);
         assert_eq!(sky.moon_illuminance, defaults.moon_illuminance);
+    }
+
+    #[test]
+    fn interface_language_defaults_to_english_and_validates_codes() {
+        let cfg = GameConfig::load("assets/config.toml");
+        assert_eq!(cfg.ui.language, "en");
+        assert_eq!(
+            crate::i18n::Language::from_config(&cfg.ui.language),
+            Ok(crate::i18n::Language::English)
+        );
+
+        let ui: UiCfg = toml::from_str("").expect("empty [ui] uses defaults");
+        assert_eq!(ui.language, "en");
+
+        let mut broken = (*cfg).clone();
+        broken.ui.language = "de".to_string();
+        assert!(broken.validate().is_err());
+    }
+
+    #[test]
+    fn language_save_preserves_comments_and_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "voxel-survival-language-test-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "# top comment\n[ui]\n# language comment\nlanguage = \"en\"\n[player]\nmove_speed = 10.0\n",
+        )
+        .expect("write temp config");
+
+        crate::i18n::save_language(&path, crate::i18n::Language::Russian).expect("save language");
+        let text = std::fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("# top comment"));
+        assert!(text.contains("# language comment"));
+        assert!(text.contains("language = \"ru\""));
+        assert!(text.contains("move_speed = 10.0"));
+
+        let cfg: toml::Value = toml::from_str(&text).expect("parse saved config");
+        let language = cfg
+            .get("ui")
+            .and_then(|ui| ui.get("language"))
+            .and_then(|value| value.as_str())
+            .expect("language field exists");
+        assert_eq!(
+            crate::i18n::Language::from_config(language),
+            Ok(crate::i18n::Language::Russian)
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

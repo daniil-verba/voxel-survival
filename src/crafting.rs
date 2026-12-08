@@ -8,6 +8,8 @@ use bevy::{
 use crate::{
     building::{BuildingState, PlacedStructure, for_each_shape_voxel},
     config::{AssemblyCfg, GameConfig, ItemStackCfg, SharedConfig, ToolKind, parse_mouse_button},
+    game_menu::PauseState,
+    i18n::{Language, Localization, item_name, tr, tr_args},
     mining::{DebrisAssets, Inventory, MiningSet, spawn_debris},
     voxel::{VoxelWorld, voxel_raycast_hit, world_voxel_at},
 };
@@ -40,6 +42,9 @@ impl CraftingState {
 
 #[derive(Component)]
 struct CraftingMenuRoot;
+
+#[derive(Component)]
+struct CraftingMenuPanel;
 
 #[derive(Component)]
 struct ToolMenuButton(usize);
@@ -310,6 +315,7 @@ fn world_craft_interaction(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     cfg: Res<SharedConfig>,
+    pause: Res<PauseState>,
     mut world: ResMut<VoxelWorld>,
     mut building: ResMut<BuildingState>,
     mut inventory: ResMut<Inventory>,
@@ -320,7 +326,7 @@ fn world_craft_interaction(
 ) {
     state.cooldown = (state.cooldown - time.delta_secs()).max(0.0);
 
-    if state.menu.is_some() {
+    if state.menu.is_some() || pause.open {
         return;
     }
 
@@ -369,6 +375,7 @@ fn world_craft_interaction(
 fn hewing_interaction(
     mouse: Res<ButtonInput<MouseButton>>,
     cfg: Res<SharedConfig>,
+    pause: Res<PauseState>,
     mut world: ResMut<VoxelWorld>,
     mut building: ResMut<BuildingState>,
     inventory: Res<Inventory>,
@@ -376,7 +383,7 @@ fn hewing_interaction(
     camera_query: Query<&Transform, With<Camera3d>>,
 ) {
     let hewing = &cfg.0.crafting.hewing;
-    if !hewing.enabled {
+    if !hewing.enabled || pause.open {
         return;
     }
 
@@ -418,9 +425,7 @@ fn hewing_interaction(
 
 // ---------- menu UI ----------
 
-fn setup_menu_ui(mut commands: Commands, cfg: Res<SharedConfig>) {
-    let menu = &cfg.0.crafting.tool_menu;
-
+fn setup_menu_ui(mut commands: Commands, cfg: Res<SharedConfig>, localization: Res<Localization>) {
     commands
         .spawn((
             Node {
@@ -453,94 +458,132 @@ fn setup_menu_ui(mut commands: Commands, cfg: Res<SharedConfig>) {
                     },
                     BackgroundColor(Color::srgba(0.10, 0.08, 0.05, 0.97)),
                     BorderColor::all(Color::srgb(0.60, 0.45, 0.20)),
+                    CraftingMenuPanel,
                     Pickable::default(),
                 ))
                 .with_children(|panel| {
-                    panel.spawn((
-                        Text::new("Workbench"),
-                        TextFont {
-                            font_size: FontSize::Px(18.0),
-                            ..default()
-                        },
-                        TextColor(Color::WHITE),
-                        Pickable::IGNORE,
-                    ));
-                    panel.spawn((
-                        Text::new("Choose a tool to craft"),
-                        TextFont {
-                            font_size: FontSize::Px(11.0),
-                            ..default()
-                        },
-                        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.6)),
-                        Pickable::IGNORE,
-                    ));
-
-                    for (i, opt) in menu.iter().enumerate() {
-                        panel
-                            .spawn((
-                                UiButton,
-                                ActivateOnPress,
-                                Node {
-                                    width: Val::Px(240.0),
-                                    padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
-                                    border_radius: BorderRadius::all(Val::Px(4.0)),
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgb(0.24, 0.19, 0.12)),
-                                ToolMenuButton(i),
-                            ))
-                            .with_child((
-                                Text::new(format!("[{}] {}", i + 1, opt.name)),
-                                TextFont {
-                                    font_size: FontSize::Px(13.0),
-                                    ..default()
-                                },
-                                TextColor(Color::srgb(0.95, 0.88, 0.72)),
-                                Pickable::IGNORE,
-                            ));
-                    }
-
-                    panel
-                        .spawn((
-                            UiButton,
-                            ActivateOnPress,
-                            Node {
-                                width: Val::Px(240.0),
-                                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
-                                justify_content: JustifyContent::Center,
-                                align_items: AlignItems::Center,
-                                border_radius: BorderRadius::all(Val::Px(4.0)),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgb(0.16, 0.15, 0.14)),
-                            ToolMenuCancel,
-                        ))
-                        .with_child((
-                            Text::new("Cancel"),
-                            TextFont {
-                                font_size: FontSize::Px(12.0),
-                                ..default()
-                            },
-                            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.8)),
-                            Pickable::IGNORE,
-                        ));
-
-                    panel.spawn((
-                        Text::new(format!(
-                            "[1-{}] or click  |  [Esc] Cancel",
-                            menu.len().min(9)
-                        )),
-                        TextFont {
-                            font_size: FontSize::Px(10.0),
-                            ..default()
-                        },
-                        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.5)),
-                        Pickable::IGNORE,
-                    ));
+                    fill_menu_panel(panel, &cfg.0, localization.language);
                 });
         });
+}
+
+fn fill_menu_panel(panel: &mut ChildSpawnerCommands<'_>, cfg: &GameConfig, language: Language) {
+    let menu = &cfg.crafting.tool_menu;
+
+    panel.spawn((
+        Text::new(tr(language, "Workbench")),
+        TextFont {
+            font_size: FontSize::Px(18.0),
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Pickable::IGNORE,
+    ));
+    panel.spawn((
+        Text::new(tr(language, "Choose a tool to craft")),
+        TextFont {
+            font_size: FontSize::Px(11.0),
+            ..default()
+        },
+        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.6)),
+        Pickable::IGNORE,
+    ));
+
+    for (i, opt) in menu.iter().enumerate() {
+        panel
+            .spawn((
+                UiButton,
+                ActivateOnPress,
+                Node {
+                    width: Val::Px(240.0),
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(Val::Px(4.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.24, 0.19, 0.12)),
+                ToolMenuButton(i),
+            ))
+            .with_child((
+                Text::new(format!(
+                    "[{}] {}",
+                    i + 1,
+                    item_name(language, &opt.output.id, &opt.name)
+                )),
+                TextFont {
+                    font_size: FontSize::Px(13.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.95, 0.88, 0.72)),
+                Pickable::IGNORE,
+            ));
+    }
+
+    panel
+        .spawn((
+            UiButton,
+            ActivateOnPress,
+            Node {
+                width: Val::Px(240.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border_radius: BorderRadius::all(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.16, 0.15, 0.14)),
+            ToolMenuCancel,
+        ))
+        .with_child((
+            Text::new(tr(language, "Cancel")),
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.8)),
+            Pickable::IGNORE,
+        ));
+
+    let max = menu.len().min(9);
+    panel.spawn((
+        Text::new(tr_args(
+            language,
+            "[{min}-{max}] or click  |  [Esc] Cancel",
+            &[("min", "1".to_string()), ("max", max.to_string())],
+        )),
+        TextFont {
+            font_size: FontSize::Px(10.0),
+            ..default()
+        },
+        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.5)),
+        Pickable::IGNORE,
+    ));
+}
+
+fn refresh_menu_language(
+    mut commands: Commands,
+    cfg: Res<SharedConfig>,
+    localization: Res<Localization>,
+    mut last: Local<Option<Language>>,
+    panels: Query<Entity, With<CraftingMenuPanel>>,
+) {
+    if *last == Some(localization.language) {
+        return;
+    }
+    if last.is_none() {
+        *last = Some(localization.language);
+        return;
+    }
+    *last = Some(localization.language);
+
+    let Ok(panel) = panels.single() else {
+        return;
+    };
+    commands.entity(panel).despawn_children();
+    commands.entity(panel).with_children(|panel| {
+        fill_menu_panel(panel, &cfg.0, localization.language);
+    });
 }
 
 fn sync_menu_visibility(
@@ -607,6 +650,7 @@ fn choose_tool(
 fn handle_menu_keys(
     keyboard: Res<ButtonInput<KeyCode>>,
     cfg: Res<SharedConfig>,
+    pause: Res<PauseState>,
     mut world: ResMut<VoxelWorld>,
     mut building: ResMut<BuildingState>,
     mut inventory: ResMut<Inventory>,
@@ -614,7 +658,7 @@ fn handle_menu_keys(
     debris_assets: Res<DebrisAssets>,
     mut commands: Commands,
 ) {
-    if state.menu.is_none() || state.cooldown > 0.0 {
+    if state.menu.is_none() || state.cooldown > 0.0 || pause.open {
         return;
     }
 
@@ -689,6 +733,7 @@ impl Plugin for CraftingPlugin {
                         .before(MiningSet),
                     handle_menu_keys.before(MiningSet),
                     sync_menu_visibility,
+                    refresh_menu_language,
                 ),
             )
             .add_observer(on_tool_menu_activate);

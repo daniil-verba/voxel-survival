@@ -11,6 +11,8 @@ use crate::{
     building::{BuildingState, PlacedStructure, for_each_shape_voxel, place_structure},
     config::{GameConfig, SharedConfig, VoxelType, parse_key_code, parse_mouse_button},
     crafting::{CraftingState, remove_structure_with_debris},
+    game_menu::PauseState,
+    i18n::{Language, Localization, item_name, tr, tr_args},
     mining::{DebrisAssets, Inventory, MiningOverlay, MiningSet, MiningTarget},
     voxel::{VoxelWorld, voxel_raycast_hit, world_voxel_at},
     world::{DayCycle, sun_direction},
@@ -396,6 +398,7 @@ fn setup_survival(
 fn update_needs(
     time: Res<Time>,
     cfg: Res<SharedConfig>,
+    pause: Res<PauseState>,
     day: Res<DayCycle>,
     campfires: Res<CampfireState>,
     keyboard: Res<ButtonInput<KeyCode>>,
@@ -407,7 +410,7 @@ fn update_needs(
 ) {
     let cfg = &cfg.0;
 
-    if !cfg.needs.enabled {
+    if !cfg.needs.enabled || pause.open {
         return;
     }
 
@@ -561,6 +564,7 @@ fn update_survival_hud(
     cfg: Res<SharedConfig>,
     state: Res<SurvivalState>,
     crafting: Res<CraftingState>,
+    pause: Res<PauseState>,
     mut nodes: ParamSet<(
         Query<&mut Node, (With<SurvivalHudRoot>, Without<SurvivalStatusText>)>,
         Query<(&NeedBarFill, &mut Node, &mut BackgroundColor), Without<SurvivalStatusText>>,
@@ -574,7 +578,7 @@ fn update_survival_hud(
         ),
     >,
 ) {
-    let visible = cfg.0.needs.enabled && !crafting.is_menu_open();
+    let visible = cfg.0.needs.enabled && !crafting.is_menu_open() && !pause.open;
     if let Ok(mut root) = nodes.p0().single_mut() {
         let display = if visible {
             Display::Flex
@@ -643,6 +647,7 @@ fn update_survival_hud(
 fn spoil_food(
     time: Res<Time>,
     cfg: Res<SharedConfig>,
+    localization: Res<Localization>,
     mut inventory: ResMut<Inventory>,
     mut state: ResMut<SurvivalState>,
 ) {
@@ -668,7 +673,7 @@ fn spoil_food(
     }
 
     if spoiled {
-        state.notify("Food spoiled in your pack.");
+        state.notify(localization.tr("Food spoiled in your pack."));
     }
 }
 
@@ -676,10 +681,12 @@ fn eat_food(
     keyboard: Res<ButtonInput<KeyCode>>,
     cfg: Res<SharedConfig>,
     crafting: Res<CraftingState>,
+    pause: Res<PauseState>,
+    localization: Res<Localization>,
     mut inventory: ResMut<Inventory>,
     mut state: ResMut<SurvivalState>,
 ) {
-    if !cfg.0.needs.enabled || crafting.is_menu_open() {
+    if !cfg.0.needs.enabled || crafting.is_menu_open() || pause.open {
         return;
     }
     let Some(key) = parse_key_code(&cfg.0.needs.eat_key) else {
@@ -690,25 +697,25 @@ fn eat_food(
     }
 
     let Some(stack) = inventory.selected_stack().cloned() else {
-        state.notify("Nothing to eat in hand.");
+        state.notify(localization.tr("Nothing to eat in hand."));
         return;
     };
     let Some(food) = cfg.0.food(&stack.id) else {
         if stack.id == cfg.0.spoilage.spoil_into {
-            state.notify("Spoiled food cannot be eaten.");
+            state.notify(localization.tr("Spoiled food cannot be eaten."));
         } else {
-            state.notify("That is not food.");
+            state.notify(localization.tr("That is not food."));
         }
         return;
     };
     if !food.edible {
-        state.notify("That food cannot be eaten.");
+        state.notify(localization.tr("That food cannot be eaten."));
         return;
     }
     if let Some(seconds) = cfg.0.spoil_seconds(&stack.id)
         && stack.age >= seconds
     {
-        state.notify("Spoiled food cannot be eaten.");
+        state.notify(localization.tr("Spoiled food cannot be eaten."));
         return;
     }
 
@@ -716,12 +723,17 @@ fn eat_food(
         return;
     }
     state.hunger = (state.hunger + food.hunger).min(cfg.0.needs.max_hunger);
-    let name = cfg
+    let authored = cfg
         .0
         .item(&stack.id)
         .map(|def| def.name.as_str())
         .unwrap_or(stack.id.as_str());
-    state.notify(format!("Ate {name} (+{:.0} hunger).", food.hunger));
+    let name = item_name(localization.language, &stack.id, authored);
+    state.notify(tr_args(
+        localization.language,
+        "Ate {name} (+{hunger} hunger).",
+        &[("name", name), ("hunger", format!("{:.0}", food.hunger))],
+    ));
 }
 
 fn structure_center(structure: &PlacedStructure) -> Vec3 {
@@ -810,6 +822,7 @@ fn ignite_campfire(
     camera_position: Vec3,
     hit: IVec3,
     state: &mut SurvivalState,
+    language: Language,
 ) -> CampfireIgnite {
     let Some(structure) = building.structure_at(hit).cloned() else {
         return CampfireIgnite::NotBranch;
@@ -893,8 +906,10 @@ fn ignite_campfire(
         },
     );
 
-    state.notify(format!(
-        "Campfire lit. {branch_count} branch(es) burn down into coal."
+    state.notify(tr_args(
+        language,
+        "Campfire lit. {count} branch(es) burn down into coal.",
+        &[("count", branch_count.to_string())],
     ));
     CampfireIgnite::Ignited
 }
@@ -907,6 +922,7 @@ fn use_campfire(
     inventory: &mut Inventory,
     state: &mut SurvivalState,
     hit: IVec3,
+    language: Language,
 ) -> bool {
     let Some(structure) = building.structure_at(hit) else {
         return false;
@@ -936,18 +952,23 @@ fn use_campfire(
             return false;
         }
         if !preview.can_add_all(&[(recipe.output.id.clone(), recipe.output.count)], cfg) {
-            state.notify("No room for cooked food.");
+            state.notify(tr(language, "No room for cooked food."));
             return true;
         }
         if inventory.take_selected(1).is_none() {
             return false;
         }
         inventory.add(&recipe.output.id, recipe.output.count, cfg);
-        let name = cfg
+        let authored = cfg
             .item(&recipe.output.id)
             .map(|def| def.name.as_str())
             .unwrap_or(recipe.output.id.as_str());
-        state.notify(format!("The campfire made {name}."));
+        let name = item_name(language, &recipe.output.id, authored);
+        state.notify(tr_args(
+            language,
+            "The campfire made {name}.",
+            &[("name", name)],
+        ));
         return true;
     }
 
@@ -959,18 +980,23 @@ fn use_campfire(
         .cloned()
     {
         if fire.fuel >= fire.max_fuel {
-            state.notify("The campfire is already fully fueled.");
+            state.notify(tr(language, "The campfire is already fully fueled."));
             return true;
         }
         if inventory.take_selected(1).is_none() {
             return false;
         }
         fire.fuel = (fire.fuel + fuel.seconds).min(fire.max_fuel);
-        let name = cfg
+        let authored = cfg
             .item(&held)
             .map(|def| def.name.as_str())
             .unwrap_or(held.as_str());
-        state.notify(format!("Added {name} to the campfire."));
+        let name = item_name(language, &held, authored);
+        state.notify(tr_args(
+            language,
+            "Added {name} to the campfire.",
+            &[("name", name)],
+        ));
         return true;
     }
 
@@ -982,6 +1008,8 @@ fn campfire_interaction(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     cfg: Res<SharedConfig>,
+    pause: Res<PauseState>,
+    localization: Res<Localization>,
     mut world: ResMut<VoxelWorld>,
     mut building: ResMut<BuildingState>,
     mut inventory: ResMut<Inventory>,
@@ -995,7 +1023,7 @@ fn campfire_interaction(
     let cfg = &cfg.0;
     campfires.cooldown = (campfires.cooldown - time.delta_secs()).max(0.0);
 
-    if !cfg.campfire.enabled || crafting.is_menu_open() {
+    if !cfg.campfire.enabled || crafting.is_menu_open() || pause.open {
         return;
     }
 
@@ -1033,6 +1061,7 @@ fn campfire_interaction(
             &mut inventory,
             &mut survival,
             hit.voxel,
+            localization.language,
         )
     } else {
         match ignite_campfire(
@@ -1045,10 +1074,11 @@ fn campfire_interaction(
             camera.translation,
             hit.voxel,
             &mut survival,
+            localization.language,
         ) {
             CampfireIgnite::Ignited => true,
             CampfireIgnite::Blocked => {
-                survival.notify("Move away or clear some space for a campfire.");
+                survival.notify(localization.tr("Move away or clear some space for a campfire."));
                 // Let the click fall through so the player can pick the
                 // branches back up and try somewhere else.
                 false
@@ -1072,6 +1102,7 @@ fn campfire_interaction(
 fn update_campfires(
     time: Res<Time>,
     cfg: Res<SharedConfig>,
+    localization: Res<Localization>,
     mut world: ResMut<VoxelWorld>,
     mut building: ResMut<BuildingState>,
     mut campfires: ResMut<CampfireState>,
@@ -1141,7 +1172,7 @@ fn update_campfires(
 
     campfires.fires = remaining;
     if burned_out > 0 {
-        survival.notify("A campfire burned out and left coal.");
+        survival.notify(localization.tr("A campfire burned out and left coal."));
     }
 }
 
@@ -1274,6 +1305,7 @@ mod tests {
             &mut inventory,
             &mut state,
             IVec3::ZERO,
+            Language::English,
         ));
 
         assert_eq!(

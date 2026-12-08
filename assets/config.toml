@@ -2,7 +2,19 @@
 # Game configuration / Конфигурация игры
 # All sizes are in voxels unless stated otherwise.
 # Все размеры указаны в вокселях, если не сказано иное.
+#
+# This is the base world. The Mod Center can overlay enabled mods
+# from mods/*/mod.toml without editing this file.
 # ============================================================
+
+
+# ------------------------------------------------------------
+# Interface / Интерфейс
+# Language of the launcher and the game: "en" or "ru".
+# Язык лаунчера и игры: "en" или "ru".
+# ------------------------------------------------------------
+[ui]
+language = "en"
 
 
 # ------------------------------------------------------------
@@ -75,6 +87,23 @@ fen_threshold       = 0.36
 forest_tree_factor  = 1.20
 fen_tree_factor     = 0.90
 ash_tree_factor     = 0.18
+
+
+# ------------------------------------------------------------
+# Mobs / Мобы
+# Passive animals wander the surface around the player.
+# Пассивные животные бродят по поверхности рядом с игроком.
+# ------------------------------------------------------------
+[mobs]
+enabled             = true
+max_count           = 8      # Animals alive at once / Животных одновременно
+spawn_interval      = 0.9    # Seconds between spawn attempts / Секунд между попытками
+spawn_min_distance  = 10.0   # Closest spawn distance / Ближайшая дистанция спавна
+spawn_max_distance  = 28.0   # Farthest spawn distance / Дальняя дистанция спавна
+despawn_distance    = 52.0   # Removal distance / Дистанция удаления
+walk_speed          = 1.15   # Wandering speed / Скорость брождения
+flee_speed          = 3.4    # Running speed / Скорость бегства
+attack_damage       = 4.0    # Damage per strike / Урон за удар
 
 
 # ------------------------------------------------------------

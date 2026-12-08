@@ -8,17 +8,26 @@ A small voxel sandbox built with Bevy.
 cargo run
 ```
 
-This opens the setup launcher. The launcher edits `assets/config.toml` and can
-start the game directly:
+This opens the launcher. It has three screens, with a persistent footer:
 
-- **Window / Player / Physics / World / Sky / Biomes / Atmosphere / Needs /
-  Spoilage / Campfire / Streaming / Mining / Building / Crafting** — adjust the
-  common gameplay settings with sliders and step buttons.
+- **Home** — a world summary, the active mod set, and a direct **Play** button.
+- **Settings** — every config category, grouped into World, Survival, and System.
+  Sliders and step buttons edit values; extra edited values are marked with an
+  amber dot. Hold **Shift** for larger steps and **Ctrl** for fine steps.
+- **Mod Center** — installed packs, manifest details, enable switches, and the
+  effective load order. Drop a mod folder or `.toml` manifest anywhere on the
+  window to install it.
+
+The footer keeps the main actions within reach:
+
+- **Open config** — opens `assets/config.toml` in `$EDITOR` (or the desktop
+  default).
+- **Reload** — re-reads the file after editing it in another app.
 - **Save** — writes the changed values back to `assets/config.toml` while keeping
   comments and formatting.
-- **Reload file** — re-reads the file after editing it by hand or in another app.
-- **Open in editor** — opens the config in `$EDITOR` (or the desktop default).
-- **Play** — saves and starts the game with the current file.
+- **Play** — saves, validates the enabled mod set, and starts the game.
+
+Press **Esc** on Settings or Mod Center to return Home.
 
 To skip the launcher and start the game immediately:
 
@@ -26,8 +35,41 @@ To skip the launcher and start the game immediately:
 cargo run -- --game
 ```
 
-The game reads `assets/config.toml` by default. Set `VOXEL_CONFIG` to use another
-path.
+The game reads `assets/config.toml` by default and then applies the enabled mods.
+Set `VOXEL_CONFIG` to use another base config path and `VOXEL_MODS` to use another
+mods directory.
+
+## Language
+
+The launcher and the game share one interface language setting. English is the
+default. Switch with the **EN / RU** control in the launcher header, or open the
+in-game pause menu with **Esc** and pick a language there. The choice is written
+immediately to `[ui] language` in the base config, so it survives restarts and
+carries over from the launcher to the game. Accepted values are `"en"` and
+`"ru"`; any other value is rejected when the config is loaded.
+
+Mod names and descriptions are authored content and stay in the language their
+author used. Built-in item names, config labels, notifications, the pause menu,
+and the debug overlay are translated in both directions.
+
+## Mods
+
+A mod is a directory inside `mods/` with a `mod.toml` manifest. Bundled examples
+**Emberfall** and **Pale Moon** show the format; they start disabled. Manage them
+in the Mod Center, or read `mods/README.md` for the full manifest reference.
+
+- **New mod** creates a valid starter pack and selects it.
+- **Rescan** re-reads manifests after you edit them.
+- **Remove** asks for a second click, then deletes the mod folder.
+- Mods with higher `priority` load later and win conflicting values.
+- Table values deep-merge over the base config; scalars and arrays replace it.
+- Enabled ids are saved in `mods/enabled.toml`; manifests themselves stay
+  read-only.
+- A broken or invalid enabled mod blocks **Play** and is named in the status bar
+  instead of starting a half-configured world.
+
+The launcher writes only the values you changed back to the base config. The game
+itself applies the same overlay, so both always agree on the effective settings.
 
 ## Controls
 
@@ -35,13 +77,13 @@ path.
 - **Shift** — sprint (costs extra hunger and fatigue)
 - **Mouse** — look
 - **Space** — jump (only while standing on the ground)
-- **LMB** — mine / interact with placed items
+- **LMB** — mine / interact with placed items / strike an animal
 - **RMB** — place the selected item / hew a placed log with an axe
 - **F** — eat the selected food
 - **R** — rotate the placement preview
 - **1–9, 0** — select a hotbar slot, or put the item away
 - **Mouse wheel** — switch between hotbar pages
-- **Esc** — close the tool menu, or quit
+- **Esc** — close the tool menu, open the pause menu, or resume
 
 The player is affected by gravity and collides with terrain, placed blocks, and
 other solid voxels. The Physics category in the launcher controls gravity, jump
@@ -127,6 +169,23 @@ A campfire provides flickering orange point light, animated flames and embers,
 spatial crackle audio, and heats the area within `campfire.heat_radius`. Its
 size, fuel values, cooking recipes, heat radius, and light are configured in
 `[campfire]`. The **Campfire** launcher category edits the main gameplay values.
+
+## Animals
+
+Cows, pigs, and chickens wander the surface around the player. They spawn out of
+view on grass, blood moss, or ash, step over the voxel terrain, avoid cliffs, and
+run away when the player gets close or strikes them. Each animal is a blocky
+low-poly model with an idle bob and swinging legs.
+
+Hold **LMB** while an animal is under the crosshair to strike it. The animal
+takes priority over the block behind it, so mining does not start by accident.
+A cow has the most health and drops three raw meat, a pig drops two, and a
+chicken drops one. Loot goes straight into the pack, where it can be cooked or
+dried at a campfire like any other raw meat.
+
+The `[mobs]` section controls the population cap, spawn distance and interval,
+wandering and flee speeds, and strike damage. The **Mobs** category in the
+launcher edits the same values. Set `enabled = false` to turn the animals off.
 
 ## Crafting
 

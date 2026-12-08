@@ -1,6 +1,8 @@
 use crate::{
     config::{SharedConfig, parse_key_code},
     crafting::CraftingState,
+    game_menu::PauseState,
+    i18n::Localization,
     physics::{self, PlayerMotion},
     survival::{self, SurvivalState},
     voxel::VoxelWorld,
@@ -39,14 +41,18 @@ fn camera_look(
     mut query: Query<&mut Transform, With<Player>>,
     cfg: Res<SharedConfig>,
     crafting: Res<CraftingState>,
+    pause: Res<PauseState>,
     mut angles: ResMut<CameraAngles>,
 ) {
     let Ok(mut transform) = query.single_mut() else {
         return;
     };
     let sens = cfg.0.player.sensitivity;
+    let blocked = crafting.is_menu_open() || pause.open;
+    // Keep draining motion while a menu is open so the camera does not jump
+    // when the player resumes.
     for event in mouse_motion.read() {
-        if crafting.is_menu_open() {
+        if blocked {
             continue;
         }
         angles.yaw -= event.delta.x * sens;
@@ -61,12 +67,13 @@ fn camera_movement(
     mut query: Query<&mut Transform, With<Player>>,
     cfg: Res<SharedConfig>,
     crafting: Res<CraftingState>,
+    pause: Res<PauseState>,
     survival: Res<SurvivalState>,
     world: Res<VoxelWorld>,
     mut motion: ResMut<PlayerMotion>,
     time: Res<Time>,
 ) {
-    if crafting.is_menu_open() || survival.respawn_requested {
+    if crafting.is_menu_open() || pause.open || survival.respawn_requested {
         return;
     }
     let Ok(mut transform) = query.single_mut() else {
@@ -160,6 +167,7 @@ fn camera_movement(
 
 fn respawn_player(
     cfg: Res<SharedConfig>,
+    localization: Res<Localization>,
     mut survival: ResMut<SurvivalState>,
     mut motion: ResMut<PlayerMotion>,
     mut query: Query<&mut Transform, With<Player>>,
@@ -186,27 +194,12 @@ fn respawn_player(
     survival.fatigue = 0.0;
     survival.starving = false;
     survival.respawn_requested = false;
-    survival.notify("You wake up at the spawn.");
+    survival.notify(localization.tr("You wake up at the spawn."));
 }
 
-fn escape_to_exit(
-    keyboard: Res<ButtonInput<KeyCode>>,
-    mut crafting: ResMut<CraftingState>,
-    mut exit: MessageWriter<AppExit>,
-) {
-    if keyboard.just_pressed(KeyCode::Escape) {
-        if crafting.menu.is_some() {
-            crafting.menu = None;
-            return;
-        }
-        exit.write(AppExit::Success);
-    }
-}
-
-// setup_debug_ui и update_debug_ui — без изменений
-fn setup_debug_ui(mut commands: Commands) {
+fn setup_debug_ui(mut commands: Commands, localization: Res<Localization>) {
     commands.spawn((
-        Text::new("Debug"),
+        Text::new(localization.tr("Debug")),
         TextFont {
             font_size: FontSize::Px(12.0),
             ..default()
@@ -230,6 +223,7 @@ fn update_debug_ui(
     diagnostic: Res<bevy::diagnostic::DiagnosticsStore>,
     voxel_world: Res<VoxelWorld>,
     day: Res<DayCycle>,
+    localization: Res<Localization>,
     mut query: Query<&mut Text, With<DebugText>>,
 ) {
     let Ok(mut text) = query.single_mut() else {
@@ -241,10 +235,13 @@ fn update_debug_ui(
         .unwrap_or(0.0);
 
     *text = Text::new(format!(
-        "FPS: {:.0}\nChunks: {}\nVoxels: {}\nTime: {}",
+        "FPS: {:.0}\n{}: {}\n{}: {}\n{}: {}",
         fps,
+        localization.tr("Chunks"),
         voxel_world.chunk_count(),
+        localization.tr("Voxels"),
         voxel_world.voxel_count(),
+        localization.tr("Time"),
         day.clock_label()
     ));
 }
@@ -262,7 +259,6 @@ impl Plugin for PlayerPlugin {
                     camera_look,
                     respawn_player,
                     camera_movement,
-                    escape_to_exit,
                     update_debug_ui,
                 ),
             );

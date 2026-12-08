@@ -351,6 +351,7 @@ fn update_building(
     keyboard: Res<ButtonInput<KeyCode>>,
     shared_cfg: Res<SharedConfig>,
     crafting: Res<CraftingState>,
+    pause: Res<crate::game_menu::PauseState>,
     mut state: ResMut<BuildingState>,
     mut inventory: ResMut<Inventory>,
     mut world: ResMut<VoxelWorld>,
@@ -374,7 +375,7 @@ fn update_building(
 
     state.cooldown = (state.cooldown - time.delta_secs()).max(0.0);
 
-    if crafting.is_menu_open() || !cfg.building.enabled {
+    if crafting.is_menu_open() || pause.open || !cfg.building.enabled {
         hide_preview(&mut preview_visibility);
         return;
     }
