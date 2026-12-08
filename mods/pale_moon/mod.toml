@@ -1,0 +1,21 @@
+# Pale Moon — an example atmosphere pack for Voxel Survival.
+
+[mod]
+id          = "pale_moon"
+name        = "Pale Moon"
+version     = "1.0.0"
+author      = "Voxel Survival"
+description = "A colder, clearer night. Moonlight cuts through the mist, stars burn brighter and the dark forest feels very far from the fire."
+priority    = 5
+
+[config.sky]
+moon_illuminance = 850.0
+ambient_night    = 26.0
+star_brightness  = 620.0
+
+[config.atmosphere]
+fog_night_color = [0.05, 0.06, 0.11]
+ambient_volume  = 0.24
+
+[config.needs]
+night_temperature = 2.0

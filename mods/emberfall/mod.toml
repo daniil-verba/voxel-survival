@@ -1,0 +1,29 @@
+# Emberfall — an example content pack for Voxel Survival.
+# Every value under [config] is deep-merged over assets/config.toml.
+
+[mod]
+id          = "emberfall"
+name        = "Emberfall"
+version     = "1.0.0"
+author      = "Voxel Survival"
+description = "Ash falls thicker, the fog creeps closer and every campfire burns brighter. A moodier night for wanderers who like to keep the dark at arm's length."
+priority    = 10
+
+[config.atmosphere]
+fog_visibility = 38.0
+motes          = 144
+fog_banks      = 18
+fire_particles = 28
+ambient_volume = 0.38
+fire_volume    = 0.9
+
+[config.world]
+light_illuminance = 7000.0
+
+[config.campfire]
+heat_radius     = 5.0
+light_intensity = 2400.0
+light_range     = 13.0
+
+[config.needs]
+fire_heat = 26.0

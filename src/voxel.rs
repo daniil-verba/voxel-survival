@@ -3,91 +3,36 @@ use bevy::{
     render::mesh::Indices,
     tasks::{AsyncComputeTaskPool, Task, TaskPoolBuilder, block_on, poll_once},
 };
-//use bevy::ecs::system::PollOnce;
 use noise::{NoiseFn, Perlin};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
-// ============================================================
-// НАСТРОЙКИ
-// ============================================================
+use crate::config::{GameConfig, SharedConfig, VoxelType};
 
-// ---- Деревья ----
-pub const TREE_TRUNK_HEIGHT_MIN: usize = 30;
-pub const TREE_TRUNK_HEIGHT_MAX: usize = 50;
-pub const TREE_TRUNK_THICKNESS_MIN: usize = 3;
-pub const TREE_TRUNK_THICKNESS_MAX: usize = 5;
-
-pub const TREE_CROWN_RADIUS_X_MIN: i32 = 8;
-pub const TREE_CROWN_RADIUS_X_MAX: i32 = 16;
-pub const TREE_CROWN_RADIUS_Y_MIN: i32 = 8;
-pub const TREE_CROWN_RADIUS_Y_MAX: i32 = 16;
-pub const TREE_CROWN_RADIUS_Z_MIN: i32 = 8;
-pub const TREE_CROWN_RADIUS_Z_MAX: i32 = 16;
-
-pub const TREE_CROWN_OFFSET_X_MIN: i32 = -2;
-pub const TREE_CROWN_OFFSET_X_MAX: i32 = 2;
-pub const TREE_CROWN_OFFSET_Z_MIN: i32 = -2;
-pub const TREE_CROWN_OFFSET_Z_MAX: i32 = 2;
-
-pub const TREE_HOLE_CHANCE_MIN: f32 = 0.05;
-pub const TREE_HOLE_CHANCE_MAX: f32 = 0.20;
-
-pub const TREE_GRID: i32 = 40;
-pub const TREE_CELL_JITTER: i32 = 4;
-pub const TREE_SPAWN_CHANCE: f32 = 0.35;
-
-// ---- Воксельный мир ----
-pub const VOXEL_SIZE: f32 = 0.1;
-pub const CHUNK_SIZE: usize = 32;
-const CHUNK_SIZE_I32: i32 = CHUNK_SIZE as i32;
-const CHUNK_VOXELS: usize = CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE;
-pub const CHUNK_WORLD_SIZE: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE;
-pub const SEED: u32 = 67;
-
-pub const TERRAIN_HEIGHT_IN_VOXELS: i32 = 50;
-pub const GRASS_DEPTH_VOXELS: i32 = 5;
-pub const DIRT_DEPTH_VOXELS: i32 = 15;
-pub const CAVE_SCALE: f64 = 0.05;
-pub const CAVE_THRESHOLD: f64 = 0.3;
-
-pub const PLAYER_SPAWN_X: f32 = 2.5;
-pub const PLAYER_SPAWN_Z: f32 = 12.5;
-pub const SPAWN_CLEAR_RADIUS: f32 = 4.0;
-
-// ---- Стриминг чанков ----
-pub const CHUNK_LOAD_RADIUS: i32 = 12;
-pub const CHUNK_UNLOAD_RADIUS: i32 = 14;
-pub const VERTICAL_LOAD_RADIUS: i32 = 3;
-pub const CHUNK_GENERATIONS_PER_FRAME: usize = 6;
-pub const CHUNK_MESHES_PER_FRAME: usize = 6;
-pub const MAX_CONCURRENT_JOBS: usize = 24;
-
-// ---- Цвета блоков ----
-const GRASS_COLOR: [f32; 3] = [0.30, 0.60, 0.20];
-const DIRT_COLOR: [f32; 3] = [0.45, 0.30, 0.15];
-const STONE_COLOR: [f32; 3] = [0.50, 0.50, 0.50];
-const WOOD_COLOR: [f32; 3] = [0.40, 0.25, 0.10];
-const LEAVES_COLOR: [f32; 3] = [0.10, 0.50, 0.10];
+// Внутренние константы шума/вариативности цвета — не геймплейные,
+// оставляем «зашитыми» (иначе пришлось бы плодить их в конфиге).
 const COLOR_VARIATION_MIN: f32 = 0.85;
 const COLOR_VARIATION_RANGE: f32 = 0.30;
 const COLOR_HASH_MOD: u32 = 100;
 const HOLE_HASH_SPACE: u64 = 10_000;
+const TERRAIN_MARGIN: i32 = 4;
+const TERRAIN_NOISE_SCALE: f32 = 0.0042;
+const TERRAIN_DETAIL_SCALE: f32 = 0.024;
+const BIOME_SPAWN_RADIUS: f32 = 240.0;
+
+const NEIGHBOR_OFFSETS: [(i32, i32, i32); 6] = [
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, 1),
+    (0, 0, -1),
+];
 
 pub type ChunkKey = (i32, i32, i32);
 pub type EditMap = HashMap<ChunkKey, HashMap<IVec3, VoxelType>>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VoxelType {
-    Air,
-    Grass,
-    Dirt,
-    Stone,
-    Wood,
-    Leaves,
-}
 
 #[derive(Resource, Default)]
 pub struct VoxelWorld {
@@ -132,8 +77,6 @@ struct ChunkJobResult {
     mesh: Option<Mesh>,
 }
 
-/// Маркер загруженного дерева. Стриминг создаёт его вместе с чанком,
-/// а система добычи удаляет, когда дерево срублено полностью.
 #[derive(Component, Clone, Copy)]
 pub struct TreeMarker {
     pub cell: (i32, i32),
@@ -150,6 +93,7 @@ struct TreeParams {
     crown_offset_x: i32,
     crown_offset_z: i32,
     hole_chance: f32,
+    leaf: Option<VoxelType>,
     seed: u64,
 }
 
@@ -162,16 +106,19 @@ struct TreeData {
 
 pub struct Chunk {
     key: ChunkKey,
+    chunk_size: usize,
     voxels: Vec<VoxelType>,
     trees: Vec<TreeData>,
     non_air: usize,
 }
 
 impl Chunk {
-    fn new(key: ChunkKey) -> Self {
+    fn new(key: ChunkKey, chunk_size: usize) -> Self {
+        let voxel_count = chunk_size * chunk_size * chunk_size;
         Self {
             key,
-            voxels: vec![VoxelType::Air; CHUNK_VOXELS],
+            chunk_size,
+            voxels: vec![VoxelType::Air; voxel_count],
             trees: Vec::new(),
             non_air: 0,
         }
@@ -181,26 +128,21 @@ impl Chunk {
         self.non_air == 0
     }
 
-    fn index(x: i32, y: i32, z: i32) -> usize {
-        x as usize + y as usize * CHUNK_SIZE + z as usize * CHUNK_SIZE * CHUNK_SIZE
+    fn index(&self, x: i32, y: i32, z: i32) -> usize {
+        x as usize + y as usize * self.chunk_size + z as usize * self.chunk_size * self.chunk_size
     }
 
     fn get_local(&self, x: i32, y: i32, z: i32) -> VoxelType {
-        self.voxels[Self::index(x, y, z)]
+        self.voxels[self.index(x, y, z)]
     }
 
     fn set_local(&mut self, x: i32, y: i32, z: i32, voxel: VoxelType) {
-        if x < 0
-            || y < 0
-            || z < 0
-            || x >= CHUNK_SIZE_I32
-            || y >= CHUNK_SIZE_I32
-            || z >= CHUNK_SIZE_I32
-        {
+        let cs = self.chunk_size as i32;
+        if x < 0 || y < 0 || z < 0 || x >= cs || y >= cs || z >= cs {
             return;
         }
 
-        let index = Self::index(x, y, z);
+        let index = self.index(x, y, z);
         let old = self.voxels[index];
         if old == voxel {
             return;
@@ -216,75 +158,85 @@ impl Chunk {
     }
 }
 
-pub fn chunk_of_voxel(v: IVec3) -> ChunkKey {
+pub fn chunk_of_voxel(v: IVec3, chunk_size: i32) -> ChunkKey {
     (
-        v.x.div_euclid(CHUNK_SIZE_I32),
-        v.y.div_euclid(CHUNK_SIZE_I32),
-        v.z.div_euclid(CHUNK_SIZE_I32),
+        v.x.div_euclid(chunk_size),
+        v.y.div_euclid(chunk_size),
+        v.z.div_euclid(chunk_size),
     )
 }
 
-pub fn local_coords(key: ChunkKey, v: IVec3) -> Option<(i32, i32, i32)> {
-    let x = v.x - key.0 * CHUNK_SIZE_I32;
-    let y = v.y - key.1 * CHUNK_SIZE_I32;
-    let z = v.z - key.2 * CHUNK_SIZE_I32;
+pub fn local_coords(key: ChunkKey, v: IVec3, chunk_size: i32) -> Option<(i32, i32, i32)> {
+    let x = v.x - key.0 * chunk_size;
+    let y = v.y - key.1 * chunk_size;
+    let z = v.z - key.2 * chunk_size;
 
-    if x < 0 || y < 0 || z < 0 || x >= CHUNK_SIZE_I32 || y >= CHUNK_SIZE_I32 || z >= CHUNK_SIZE_I32
-    {
+    if x < 0 || y < 0 || z < 0 || x >= chunk_size || y >= chunk_size || z >= chunk_size {
         None
     } else {
         Some((x, y, z))
     }
 }
 
-fn voxel_center(v: IVec3) -> Vec3 {
-    v.as_vec3() * VOXEL_SIZE
+fn voxel_center(v: IVec3, voxel_size: f32) -> Vec3 {
+    v.as_vec3() * voxel_size
 }
 
-fn world_to_chunk_coord(world: f32) -> i32 {
-    (world / CHUNK_WORLD_SIZE).floor() as i32
+fn world_to_chunk_coord(world: f32, chunk_world_size: f32) -> i32 {
+    (world / chunk_world_size).floor() as i32
 }
 
-fn chunk_min(key: ChunkKey) -> IVec3 {
-    IVec3::new(
-        key.0 * CHUNK_SIZE_I32,
-        key.1 * CHUNK_SIZE_I32,
-        key.2 * CHUNK_SIZE_I32,
-    )
+fn chunk_min(key: ChunkKey, chunk_size: i32) -> IVec3 {
+    IVec3::new(key.0 * chunk_size, key.1 * chunk_size, key.2 * chunk_size)
 }
 
-fn chunk_origin(key: ChunkKey) -> Vec3 {
-    chunk_min(key).as_vec3() * VOXEL_SIZE
+fn chunk_origin(key: ChunkKey, chunk_size: i32, voxel_size: f32) -> Vec3 {
+    chunk_min(key, chunk_size).as_vec3() * voxel_size
 }
 
-fn surface_chunk_y() -> i32 {
-    TERRAIN_HEIGHT_IN_VOXELS.div_euclid(CHUNK_SIZE_I32)
+fn terrain_min_y(cfg: &GameConfig) -> i32 {
+    cfg.world.terrain_height
+        - cfg.world.terrain_variation
+        - cfg.world.terrain_detail.ceil() as i32
+        - TERRAIN_MARGIN
 }
 
-fn tree_base_y() -> i32 {
-    TERRAIN_HEIGHT_IN_VOXELS + 1
+fn terrain_max_y(cfg: &GameConfig) -> i32 {
+    cfg.world.terrain_height
+        + cfg.world.terrain_variation
+        + cfg.world.terrain_detail.ceil() as i32
+        + TERRAIN_MARGIN
 }
 
-fn tree_max_top_y() -> i32 {
-    tree_base_y() + TREE_TRUNK_HEIGHT_MAX as i32 + TREE_CROWN_RADIUS_Y_MAX + 1
+fn surface_chunk_y(cfg: &GameConfig) -> i32 {
+    terrain_min_y(cfg).div_euclid(cfg.world.chunk_size as i32)
 }
 
-fn tree_top_chunk_y() -> i32 {
-    tree_max_top_y().div_euclid(CHUNK_SIZE_I32)
+fn tree_base_y(cfg: &GameConfig, x: i32, z: i32) -> i32 {
+    terrain_height_at(cfg, x, z) + 1
 }
 
-fn tree_max_horizontal_extent() -> i32 {
-    let max_radius = TREE_CROWN_RADIUS_X_MAX.max(TREE_CROWN_RADIUS_Z_MAX);
-    let max_offset = (-TREE_CROWN_OFFSET_X_MIN)
-        .max(TREE_CROWN_OFFSET_X_MAX)
-        .max(-TREE_CROWN_OFFSET_Z_MIN)
-        .max(TREE_CROWN_OFFSET_Z_MAX);
-
-    max_radius + max_offset + TREE_TRUNK_THICKNESS_MAX as i32
+fn tree_max_top_y(cfg: &GameConfig) -> i32 {
+    terrain_max_y(cfg) + cfg.trees.trunk_height[1] + cfg.trees.crown_radius_y[1] + 2
 }
 
-fn tree_cell_seed(x: i32, z: i32) -> u64 {
-    let mut seed = SEED as u64;
+fn tree_top_chunk_y(cfg: &GameConfig) -> i32 {
+    tree_max_top_y(cfg).div_euclid(cfg.world.chunk_size as i32)
+}
+
+fn tree_max_horizontal_extent(cfg: &GameConfig) -> i32 {
+    let t = &cfg.trees;
+    let max_radius = t.crown_radius_x[1].max(t.crown_radius_z[1]);
+    let max_offset = (-t.crown_offset_x[0])
+        .max(t.crown_offset_x[1])
+        .max(-t.crown_offset_z[0])
+        .max(t.crown_offset_z[1]);
+
+    max_radius + max_offset + t.trunk_thickness[1]
+}
+
+fn tree_cell_seed(world_seed: u32, x: i32, z: i32) -> u64 {
+    let mut seed = world_seed as u64;
     seed ^= (x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     seed ^= (z as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
     seed
@@ -303,7 +255,127 @@ fn voxel_hash(seed: u64, x: i32, y: i32, z: i32) -> u64 {
     h
 }
 
-// Детерминированный RNG без зависимости от версии rand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Biome {
+    DarkForest,
+    BloodFen,
+    AshenWaste,
+}
+
+impl Biome {
+    fn surface(self) -> VoxelType {
+        match self {
+            Biome::DarkForest => VoxelType::Grass,
+            Biome::BloodFen => VoxelType::BloodMoss,
+            Biome::AshenWaste => VoxelType::Ash,
+        }
+    }
+
+    fn leaves(self) -> Option<VoxelType> {
+        match self {
+            Biome::DarkForest => Some(VoxelType::Leaves),
+            Biome::BloodFen => Some(VoxelType::BloodLeaves),
+            // The ashen waste is full of blackened, leafless trunks.
+            Biome::AshenWaste => None,
+        }
+    }
+}
+
+fn smooth01(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value * value * (3.0 - 2.0 * value)
+}
+
+fn noise_unit(seed: u64, x: i32, z: i32) -> f32 {
+    (voxel_hash(seed, x, 0, z) & 0xFF_FFFF) as f32 / 0xFF_FFFF as f32
+}
+
+/// Smooth value noise in `-1..=1`. The low cost makes it suitable for
+/// per-column terrain sampling while still being deterministic per seed.
+fn value_noise(seed: u64, x: f32, z: f32) -> f32 {
+    let x0 = x.floor() as i32;
+    let z0 = z.floor() as i32;
+    let tx = smooth01(x - x0 as f32);
+    let tz = smooth01(z - z0 as f32);
+
+    let a = noise_unit(seed, x0, z0);
+    let b = noise_unit(seed, x0 + 1, z0);
+    let c = noise_unit(seed, x0, z0 + 1);
+    let d = noise_unit(seed, x0 + 1, z0 + 1);
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    (top + (bottom - top) * tz) * 2.0 - 1.0
+}
+
+fn fbm_noise(seed: u64, x: f32, z: f32) -> f32 {
+    value_noise(seed, x, z) * 0.68
+        + value_noise(seed ^ 0xA53C_9E71, x * 2.07 + 13.7, z * 2.07 - 8.3) * 0.32
+}
+
+fn biome_at(cfg: &GameConfig, x: i32, z: i32) -> Biome {
+    if !cfg.biomes.enabled {
+        return Biome::DarkForest;
+    }
+
+    let scale = cfg.biomes.scale as f32;
+    let mut sample = smooth01(
+        (fbm_noise(
+            cfg.world.seed as u64 ^ 0xB10E_51A7,
+            x as f32 * scale,
+            z as f32 * scale,
+        ) + 1.0)
+            * 0.5,
+    ) * 2.0
+        - 1.0;
+
+    // Keep the opening area in the dark forest, then let the other biomes take
+    // over as the player travels. The bias fades over a long distance so the
+    // transition does not look like a hard ring.
+    let spawn_x = cfg.player.spawn_x / cfg.world.voxel_size;
+    let spawn_z = cfg.player.spawn_z / cfg.world.voxel_size;
+    let distance = ((x as f32 - spawn_x).powi(2) + (z as f32 - spawn_z).powi(2)).sqrt();
+    let spawn_bias = 1.0 - smooth01((distance - 60.0) / (BIOME_SPAWN_RADIUS - 60.0));
+    // Blend the sample toward a deep forest value near spawn instead of
+    // merely nudging it, so the opening area is dark forest for any seed.
+    sample = sample * (1.0 - spawn_bias) - 0.35 * spawn_bias;
+
+    if sample <= cfg.biomes.forest_threshold {
+        Biome::DarkForest
+    } else if sample <= cfg.biomes.fen_threshold {
+        Biome::BloodFen
+    } else {
+        Biome::AshenWaste
+    }
+}
+
+fn terrain_height_at(cfg: &GameConfig, x: i32, z: i32) -> i32 {
+    let biome = biome_at(cfg, x, z);
+    let scale = TERRAIN_NOISE_SCALE;
+    let broad = fbm_noise(
+        cfg.world.seed as u64 ^ 0x7E44_1F39,
+        x as f32 * scale,
+        z as f32 * scale,
+    );
+    let detail = value_noise(
+        cfg.world.seed as u64 ^ 0x2C1B_8D53,
+        x as f32 * TERRAIN_DETAIL_SCALE,
+        z as f32 * TERRAIN_DETAIL_SCALE,
+    );
+    let biome_amplitude = match biome {
+        Biome::DarkForest => 0.85,
+        Biome::BloodFen => 0.45,
+        Biome::AshenWaste => 1.30,
+    };
+
+    let base = cfg.world.terrain_height as f32;
+    let height = base
+        + broad * cfg.world.terrain_variation as f32 * biome_amplitude
+        + detail * cfg.world.terrain_detail;
+    height
+        .round()
+        .clamp(terrain_min_y(cfg) as f32, terrain_max_y(cfg) as f32) as i32
+}
+
 struct HashRng {
     state: u64,
 }
@@ -379,6 +451,14 @@ impl TreeData {
             return Some(VoxelType::Wood);
         }
 
+        let Some(leaf) = p.leaf else {
+            return None;
+        };
+
+        if p.crown_radius_x <= 0 || p.crown_radius_y <= 0 || p.crown_radius_z <= 0 {
+            return None;
+        }
+
         let center = self.crown_center();
         let dx = (x as f32 - center.x) / p.crown_radius_x as f32;
         let dy = (y as f32 - center.y) / p.crown_radius_y as f32;
@@ -393,46 +473,52 @@ impl TreeData {
             return None;
         }
 
-        Some(VoxelType::Leaves)
+        Some(leaf)
     }
 }
 
-fn tree_for_cell(cell_x: i32, cell_z: i32) -> Option<TreeData> {
-    let seed = tree_cell_seed(cell_x, cell_z);
+fn tree_for_cell(cfg: &GameConfig, cell_x: i32, cell_z: i32) -> Option<TreeData> {
+    let seed = tree_cell_seed(cfg.world.seed, cell_x, cell_z);
     let mut rng = HashRng::new(seed);
+    let t = &cfg.trees;
+    let spawn_roll = rng.next_f32();
 
-    if rng.next_f32() >= TREE_SPAWN_CHANCE {
+    let half = t.grid / 2;
+    let base_x = cell_x * t.grid + half + rng.range_i32(-t.cell_jitter, t.cell_jitter);
+    let base_z = cell_z * t.grid + half + rng.range_i32(-t.cell_jitter, t.cell_jitter);
+
+    let world_x = base_x as f32 * cfg.world.voxel_size;
+    let world_z = base_z as f32 * cfg.world.voxel_size;
+    let dx = world_x - cfg.player.spawn_x;
+    let dz = world_z - cfg.player.spawn_z;
+    let r = cfg.player.spawn_clear_radius;
+    if dx * dx + dz * dz < r * r {
         return None;
     }
 
-    let half = TREE_GRID / 2;
-    let base_x = cell_x * TREE_GRID + half + rng.range_i32(-TREE_CELL_JITTER, TREE_CELL_JITTER);
-    let base_z = cell_z * TREE_GRID + half + rng.range_i32(-TREE_CELL_JITTER, TREE_CELL_JITTER);
-
-    let world_x = base_x as f32 * VOXEL_SIZE;
-    let world_z = base_z as f32 * VOXEL_SIZE;
-    let dx = world_x - PLAYER_SPAWN_X;
-    let dz = world_z - PLAYER_SPAWN_Z;
-    if dx * dx + dz * dz < SPAWN_CLEAR_RADIUS * SPAWN_CLEAR_RADIUS {
+    let biome = biome_at(cfg, base_x, base_z);
+    let factor = match biome {
+        Biome::DarkForest => cfg.biomes.forest_tree_factor,
+        Biome::BloodFen => cfg.biomes.fen_tree_factor,
+        Biome::AshenWaste => cfg.biomes.ash_tree_factor,
+    };
+    let spawn_chance = (t.spawn_chance * factor).clamp(0.0, 1.0);
+    if spawn_roll >= spawn_chance {
         return None;
     }
 
-    let trunk_height = rng.range_i32(TREE_TRUNK_HEIGHT_MIN as i32, TREE_TRUNK_HEIGHT_MAX as i32);
-    let trunk_thickness = rng.range_i32(
-        TREE_TRUNK_THICKNESS_MIN as i32,
-        TREE_TRUNK_THICKNESS_MAX as i32,
-    );
-    let crown_radius_x = rng.range_i32(TREE_CROWN_RADIUS_X_MIN, TREE_CROWN_RADIUS_X_MAX);
-    let crown_radius_y = rng.range_i32(TREE_CROWN_RADIUS_Y_MIN, TREE_CROWN_RADIUS_Y_MAX);
-    let crown_radius_z = rng.range_i32(TREE_CROWN_RADIUS_Z_MIN, TREE_CROWN_RADIUS_Z_MAX);
-    let crown_offset_x = rng.range_i32(TREE_CROWN_OFFSET_X_MIN, TREE_CROWN_OFFSET_X_MAX);
-    let crown_offset_z = rng.range_i32(TREE_CROWN_OFFSET_Z_MIN, TREE_CROWN_OFFSET_Z_MAX);
-    let hole_chance =
-        TREE_HOLE_CHANCE_MIN + rng.next_f32() * (TREE_HOLE_CHANCE_MAX - TREE_HOLE_CHANCE_MIN);
+    let trunk_height = rng.range_i32(t.trunk_height[0], t.trunk_height[1]);
+    let trunk_thickness = rng.range_i32(t.trunk_thickness[0], t.trunk_thickness[1]);
+    let crown_radius_x = rng.range_i32(t.crown_radius_x[0], t.crown_radius_x[1]);
+    let crown_radius_y = rng.range_i32(t.crown_radius_y[0], t.crown_radius_y[1]);
+    let crown_radius_z = rng.range_i32(t.crown_radius_z[0], t.crown_radius_z[1]);
+    let crown_offset_x = rng.range_i32(t.crown_offset_x[0], t.crown_offset_x[1]);
+    let crown_offset_z = rng.range_i32(t.crown_offset_z[0], t.crown_offset_z[1]);
+    let hole_chance = t.hole_chance[0] + rng.next_f32() * (t.hole_chance[1] - t.hole_chance[0]);
 
     Some(TreeData {
         cell: (cell_x, cell_z),
-        base: IVec3::new(base_x, tree_base_y(), base_z),
+        base: IVec3::new(base_x, tree_base_y(cfg, base_x, base_z), base_z),
         params: TreeParams {
             trunk_height,
             trunk_thickness,
@@ -442,20 +528,23 @@ fn tree_for_cell(cell_x: i32, cell_z: i32) -> Option<TreeData> {
             crown_offset_x,
             crown_offset_z,
             hole_chance,
+            leaf: biome.leaves(),
             seed,
         },
     })
 }
 
-fn terrain_voxel(x: i32, y: i32, z: i32, perlin: &Perlin) -> VoxelType {
-    let grass_top = TERRAIN_HEIGHT_IN_VOXELS;
-    let grass_bottom = grass_top - GRASS_DEPTH_VOXELS;
-    let dirt_bottom = grass_bottom - DIRT_DEPTH_VOXELS;
+fn terrain_voxel(x: i32, y: i32, z: i32, cfg: &GameConfig, perlin: &Perlin) -> VoxelType {
+    let w = &cfg.world;
+    let biome = biome_at(cfg, x, z);
+    let grass_top = terrain_height_at(cfg, x, z);
+    let grass_bottom = grass_top - w.grass_depth;
+    let dirt_bottom = grass_bottom - w.dirt_depth;
 
     let base_type = if y > grass_top {
         VoxelType::Air
     } else if y > grass_bottom {
-        VoxelType::Grass
+        biome.surface()
     } else if y > dirt_bottom {
         VoxelType::Dirt
     } else {
@@ -463,9 +552,9 @@ fn terrain_voxel(x: i32, y: i32, z: i32, perlin: &Perlin) -> VoxelType {
     };
 
     if base_type != VoxelType::Air && y <= grass_bottom {
-        let scale = VOXEL_SIZE as f64 * CAVE_SCALE;
+        let scale = w.voxel_size as f64 * w.cave_scale;
         let density = perlin.get([x as f64 * scale, y as f64 * scale, z as f64 * scale]);
-        if density > CAVE_THRESHOLD {
+        if density > w.cave_threshold {
             return VoxelType::Air;
         }
     }
@@ -474,40 +563,43 @@ fn terrain_voxel(x: i32, y: i32, z: i32, perlin: &Perlin) -> VoxelType {
 }
 
 // ============================================================
-// Генерация чанка + меша в фоновом потоке
+// Генерация чанка + меша
 // ============================================================
 
-const PAD: usize = CHUNK_SIZE + 2;
-const PAD_VOXELS: usize = PAD * PAD * PAD;
-
-fn padded_index(x: i32, y: i32, z: i32) -> usize {
-    (x + 1) as usize + (y + 1) as usize * PAD + (z + 1) as usize * PAD * PAD
+fn padded_index(chunk_size: usize, x: i32, y: i32, z: i32) -> usize {
+    let pad = chunk_size + 2;
+    (x + 1) as usize + (y + 1) as usize * pad + (z + 1) as usize * pad * pad
 }
 
 fn generate_chunk_with_mesh(
     key: ChunkKey,
+    cfg: &GameConfig,
     chopped: &HashSet<(i32, i32)>,
     edits: &EditMap,
 ) -> (Chunk, Option<Mesh>) {
-    let mut chunk = Chunk::new(key);
+    let chunk_size = cfg.world.chunk_size;
+    let cs_i32 = chunk_size as i32;
+    let pad = chunk_size + 2;
+    let pad_voxels = pad * pad * pad;
 
-    if key.1 > tree_top_chunk_y() && edits.is_empty() {
+    let mut chunk = Chunk::new(key, chunk_size);
+
+    if key.1 > tree_top_chunk_y(cfg) && edits.is_empty() {
         return (chunk, None);
     }
 
-    let mut padded = vec![VoxelType::Air; PAD_VOXELS];
-    let perlin = Perlin::new(SEED);
-    let min = chunk_min(key);
+    let mut padded = vec![VoxelType::Air; pad_voxels];
+    let perlin = Perlin::new(cfg.world.seed);
+    let min = chunk_min(key, cs_i32);
 
-    //Terrain + один воксель padding по всем сторонам.
-    for z in -1..=CHUNK_SIZE_I32 {
-        for y in -1..=CHUNK_SIZE_I32 {
-            for x in -1..=CHUNK_SIZE_I32 {
+    for z in -1..=cs_i32 {
+        for y in -1..=cs_i32 {
+            for x in -1..=cs_i32 {
                 let wx = min.x + x;
                 let wy = min.y + y;
                 let wz = min.z + z;
-                let voxel = terrain_voxel(wx, wy, wz, &perlin);
-                padded[padded_index(x, y, z)] = voxel;
+                let voxel = terrain_voxel(wx, wy, wz, cfg, &perlin);
+                padded[padded_index(chunk_size, x, y, z)] = voxel;
                 if x >= 0 && y >= 0 && z >= 0 {
                     chunk.set_local(x, y, z, voxel);
                 }
@@ -515,38 +607,42 @@ fn generate_chunk_with_mesh(
         }
     }
 
-    add_trees_to_padded(key, &mut chunk, &mut padded, chopped);
-    apply_edits_to_padded(key, &mut chunk, &mut padded, edits);
+    add_trees_to_padded(cfg, key, &mut chunk, &mut padded, chopped);
+    apply_edits_to_padded(chunk_size, key, &mut chunk, &mut padded, edits);
 
     let mesh = if chunk.is_empty() {
         None
     } else {
-        mesh_from_padded(key, &padded)
+        mesh_from_padded(key, chunk_size, &padded, cfg)
     };
 
     (chunk, mesh)
 }
 
 fn add_trees_to_padded(
+    cfg: &GameConfig,
     key: ChunkKey,
     chunk: &mut Chunk,
     padded: &mut [VoxelType],
     chopped: &HashSet<(i32, i32)>,
 ) {
-    let min = chunk_min(key);
+    let chunk_size = cfg.world.chunk_size;
+    let cs_i32 = chunk_size as i32;
+    let min = chunk_min(key, cs_i32);
     let padded_min = min - IVec3::ONE;
-    let padded_max = min + IVec3::splat(CHUNK_SIZE_I32);
-    let chunk_max = min + IVec3::splat(CHUNK_SIZE_I32 - 1);
+    let padded_max = min + IVec3::splat(cs_i32);
+    let chunk_max = min + IVec3::splat(cs_i32 - 1);
 
-    if padded_max.y < tree_base_y() || padded_min.y > tree_max_top_y() {
+    if padded_max.y < terrain_min_y(cfg) || padded_min.y > tree_max_top_y(cfg) {
         return;
     }
 
-    let extent = tree_max_horizontal_extent();
-    let min_cell_x = (padded_min.x - extent).div_euclid(TREE_GRID);
-    let max_cell_x = (padded_max.x + extent).div_euclid(TREE_GRID);
-    let min_cell_z = (padded_min.z - extent).div_euclid(TREE_GRID);
-    let max_cell_z = (padded_max.z + extent).div_euclid(TREE_GRID);
+    let extent = tree_max_horizontal_extent(cfg);
+    let grid = cfg.trees.grid;
+    let min_cell_x = (padded_min.x - extent).div_euclid(grid);
+    let max_cell_x = (padded_max.x + extent).div_euclid(grid);
+    let min_cell_z = (padded_min.z - extent).div_euclid(grid);
+    let max_cell_z = (padded_max.z + extent).div_euclid(grid);
 
     for cell_z in min_cell_z..=max_cell_z {
         for cell_x in min_cell_x..=max_cell_x {
@@ -554,7 +650,7 @@ fn add_trees_to_padded(
                 continue;
             }
 
-            let Some(tree) = tree_for_cell(cell_x, cell_z) else {
+            let Some(tree) = tree_for_cell(cfg, cell_x, cell_z) else {
                 continue;
             };
 
@@ -586,11 +682,10 @@ fn add_trees_to_padded(
                         let lx = x - min.x;
                         let ly = y - min.y;
                         let lz = z - min.z;
-                        let p = padded_index(lx, ly, lz);
+                        let p = padded_index(chunk_size, lx, ly, lz);
                         if padded[p] != VoxelType::Air {
                             continue;
                         }
-
                         if let Some(voxel) = tree.voxel_at(x, y, z) {
                             padded[p] = voxel;
                             if lx >= 0 && ly >= 0 && lz >= 0 {
@@ -615,12 +710,14 @@ fn add_trees_to_padded(
 }
 
 fn apply_edits_to_padded(
+    chunk_size: usize,
     key: ChunkKey,
     chunk: &mut Chunk,
     padded: &mut [VoxelType],
     edits: &EditMap,
 ) {
-    let min = chunk_min(key);
+    let cs_i32 = chunk_size as i32;
+    let min = chunk_min(key, cs_i32);
     for dz in -1..=1 {
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -633,17 +730,11 @@ fn apply_edits_to_padded(
                     let lx = v.x - min.x;
                     let ly = v.y - min.y;
                     let lz = v.z - min.z;
-                    if lx < -1
-                        || ly < -1
-                        || lz < -1
-                        || lx > CHUNK_SIZE_I32
-                        || ly > CHUNK_SIZE_I32
-                        || lz > CHUNK_SIZE_I32
-                    {
+                    if lx < -1 || ly < -1 || lz < -1 || lx > cs_i32 || ly > cs_i32 || lz > cs_i32 {
                         continue;
                     }
 
-                    padded[padded_index(lx, ly, lz)] = voxel;
+                    padded[padded_index(chunk_size, lx, ly, lz)] = voxel;
                     if lx >= 0 && ly >= 0 && lz >= 0 {
                         chunk.set_local(lx, ly, lz, voxel);
                     }
@@ -653,18 +744,27 @@ fn apply_edits_to_padded(
     }
 }
 
-// ============================================================
-// Корректный greedy meshing
-// ============================================================
+fn voxel_linear_rgb(cfg: &GameConfig, voxel: VoxelType) -> [f32; 3] {
+    let srgb = cfg.voxel(voxel).map(|v| v.color).unwrap_or([1.0, 1.0, 1.0]);
+    let c = Color::srgb(srgb[0], srgb[1], srgb[2]).to_linear();
+    [c.red, c.green, c.blue]
+}
 
-fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
+fn mesh_from_padded(
+    key: ChunkKey,
+    chunk_size: usize,
+    padded: &[VoxelType],
+    cfg: &GameConfig,
+) -> Option<Mesh> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut colors: Vec<[f32; 4]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
 
-    let origin = chunk_origin(key);
+    let voxel_size = cfg.world.voxel_size;
+    let origin = chunk_origin(key, chunk_size as i32, voxel_size);
+    let world_seed = cfg.world.seed as u64;
 
     for axis in 0..3usize {
         for direction in [-1i32, 1i32] {
@@ -685,15 +785,13 @@ fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
                 _ => unreachable!(),
             };
 
-            // Для каких направлений нужно развернуть порядок индексов,
-            // чтобы нормаль совпадала с порядком вершин (backface culling).
             let flip_winding = matches!((axis, direction), (0, -1) | (1, 1) | (2, -1));
 
-            for w in 0..CHUNK_SIZE {
-                let mut mask = [VoxelType::Air; CHUNK_SIZE * CHUNK_SIZE];
+            for w in 0..chunk_size {
+                let mut mask = vec![VoxelType::Air; chunk_size * chunk_size];
 
-                for v in 0..CHUNK_SIZE {
-                    for u in 0..CHUNK_SIZE {
+                for v in 0..chunk_size {
+                    for u in 0..chunk_size {
                         let (x, y, z) = match axis {
                             0 => (w as i32, u as i32, v as i32),
                             1 => (u as i32, w as i32, v as i32),
@@ -701,7 +799,7 @@ fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
                             _ => unreachable!(),
                         };
 
-                        let voxel = padded[padded_index(x, y, z)];
+                        let voxel = padded[padded_index(chunk_size, x, y, z)];
                         if voxel == VoxelType::Air {
                             continue;
                         }
@@ -713,28 +811,28 @@ fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
                             _ => unreachable!(),
                         };
 
-                        if padded[padded_index(nx, ny, nz)] == VoxelType::Air {
-                            mask[u + v * CHUNK_SIZE] = voxel;
+                        if padded[padded_index(chunk_size, nx, ny, nz)] == VoxelType::Air {
+                            mask[u + v * chunk_size] = voxel;
                         }
                     }
                 }
 
-                for v in 0..CHUNK_SIZE {
-                    for u in 0..CHUNK_SIZE {
-                        let voxel = mask[u + v * CHUNK_SIZE];
+                for v in 0..chunk_size {
+                    for u in 0..chunk_size {
+                        let voxel = mask[u + v * chunk_size];
                         if voxel == VoxelType::Air {
                             continue;
                         }
 
                         let mut width = 1;
-                        while u + width < CHUNK_SIZE && mask[u + width + v * CHUNK_SIZE] == voxel {
+                        while u + width < chunk_size && mask[u + width + v * chunk_size] == voxel {
                             width += 1;
                         }
 
                         let mut height = 1;
-                        'height: while v + height < CHUNK_SIZE {
+                        'height: while v + height < chunk_size {
                             for du in 0..width {
-                                if mask[u + du + (v + height) * CHUNK_SIZE] != voxel {
+                                if mask[u + du + (v + height) * chunk_size] != voxel {
                                     break 'height;
                                 }
                             }
@@ -774,16 +872,16 @@ fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
                             (corners[0][1] + corners[2][1]) * 0.5,
                             (corners[0][2] + corners[2][2]) * 0.5,
                         );
-                        let world_center = origin + center_local * VOXEL_SIZE;
-                        let hx = (world_center.x / VOXEL_SIZE).floor() as i32;
-                        let hy = (world_center.y / VOXEL_SIZE).floor() as i32;
-                        let hz = (world_center.z / VOXEL_SIZE).floor() as i32;
-                        let hash = voxel_hash(SEED as u64, hx, hy, hz);
+                        let world_center = origin + center_local * voxel_size;
+                        let hx = (world_center.x / voxel_size).floor() as i32;
+                        let hy = (world_center.y / voxel_size).floor() as i32;
+                        let hz = (world_center.z / voxel_size).floor() as i32;
+                        let hash = voxel_hash(world_seed, hx, hy, hz);
                         let variation = COLOR_VARIATION_MIN
                             + (hash % COLOR_HASH_MOD as u64) as f32 / COLOR_HASH_MOD as f32
                                 * COLOR_VARIATION_RANGE;
 
-                        let base = voxel_linear_rgb(voxel);
+                        let base = voxel_linear_rgb(cfg, voxel);
                         let color = [
                             base[0] * shade * variation,
                             base[1] * shade * variation,
@@ -794,9 +892,9 @@ fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
                         let base_index = positions.len() as u32;
                         for corner in corners {
                             positions.push([
-                                corner[0] * VOXEL_SIZE,
-                                corner[1] * VOXEL_SIZE,
-                                corner[2] * VOXEL_SIZE,
+                                corner[0] * voxel_size,
+                                corner[1] * voxel_size,
+                                corner[2] * voxel_size,
                             ]);
                             normals.push(normal);
                             colors.push(color);
@@ -829,7 +927,7 @@ fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
 
                         for dv in 0..height {
                             for du in 0..width {
-                                mask[u + du + (v + dv) * CHUNK_SIZE] = VoxelType::Air;
+                                mask[u + du + (v + dv) * chunk_size] = VoxelType::Air;
                             }
                         }
                     }
@@ -854,35 +952,9 @@ fn mesh_from_padded(key: ChunkKey, padded: &[VoxelType]) -> Option<Mesh> {
     Some(mesh)
 }
 
-pub fn voxel_rgb(voxel: VoxelType) -> [f32; 3] {
-    match voxel {
-        VoxelType::Grass => GRASS_COLOR,
-        VoxelType::Dirt => DIRT_COLOR,
-        VoxelType::Stone => STONE_COLOR,
-        VoxelType::Wood => WOOD_COLOR,
-        VoxelType::Leaves => LEAVES_COLOR,
-        VoxelType::Air => [1.0, 1.0, 1.0],
-    }
-}
-
-pub fn voxel_color(voxel: VoxelType) -> Color {
-    let rgb = voxel_rgb(voxel);
-    Color::srgb(rgb[0], rgb[1], rgb[2])
-}
-
-fn voxel_linear_rgb(voxel: VoxelType) -> [f32; 3] {
-    let c = voxel_color(voxel).to_linear();
-    [c.red, c.green, c.blue]
-}
-
-const NEIGHBOR_OFFSETS: [(i32, i32, i32); 6] = [
-    (1, 0, 0),
-    (-1, 0, 0),
-    (0, 1, 0),
-    (0, -1, 0),
-    (0, 0, 1),
-    (0, 0, -1),
-];
+// ============================================================
+// Стриминг
+// ============================================================
 
 fn neighbors(key: ChunkKey) -> impl Iterator<Item = ChunkKey> {
     NEIGHBOR_OFFSETS
@@ -899,22 +971,19 @@ fn mark_dirty(world: &mut VoxelWorld, key: ChunkKey) {
     }
 }
 
-// ============================================================
-// Стриминг
-// ============================================================
+fn compute_view(pos: Vec3, cfg: &GameConfig) -> ViewKey {
+    let chunk_world_size = cfg.world.chunk_size as f32 * cfg.world.voxel_size;
+    let center_x = world_to_chunk_coord(pos.x, chunk_world_size);
+    let center_y = world_to_chunk_coord(pos.y, chunk_world_size);
+    let center_z = world_to_chunk_coord(pos.z, chunk_world_size);
 
-fn compute_view(pos: Vec3) -> ViewKey {
-    let center_x = world_to_chunk_coord(pos.x);
-    let center_y = world_to_chunk_coord(pos.y);
-    let center_z = world_to_chunk_coord(pos.z);
+    let mut bottom_y = center_y - cfg.streaming.vertical_load_radius;
+    let mut top_y = center_y + cfg.streaming.vertical_load_radius;
 
-    let mut bottom_y = center_y - VERTICAL_LOAD_RADIUS;
-    let mut top_y = center_y + VERTICAL_LOAD_RADIUS;
-
-    // Если игрок рядом с поверхностью, гарантированно грузим землю и кроны деревьев.
-    if bottom_y <= surface_chunk_y() && top_y >= surface_chunk_y() {
-        bottom_y = bottom_y.min(surface_chunk_y() - 1);
-        top_y = top_y.max(tree_top_chunk_y());
+    let surface = surface_chunk_y(cfg);
+    if bottom_y <= surface && top_y >= surface {
+        bottom_y = bottom_y.min(surface - 1);
+        top_y = top_y.max(tree_top_chunk_y(cfg));
     }
 
     ViewKey {
@@ -926,20 +995,18 @@ fn compute_view(pos: Vec3) -> ViewKey {
     }
 }
 
-fn key_in_load_bounds(key: ChunkKey, view: &ViewKey) -> bool {
+fn key_in_load_bounds(key: ChunkKey, view: &ViewKey, cfg: &GameConfig) -> bool {
+    let r = cfg.streaming.load_radius;
     let dx = key.0 - view.center_x;
     let dz = key.2 - view.center_z;
-    dx * dx + dz * dz <= CHUNK_LOAD_RADIUS * CHUNK_LOAD_RADIUS
-        && key.1 >= view.bottom_y
-        && key.1 <= view.top_y
+    dx * dx + dz * dz <= r * r && key.1 >= view.bottom_y && key.1 <= view.top_y
 }
 
-fn key_in_unload_bounds(key: ChunkKey, view: &ViewKey) -> bool {
+fn key_in_unload_bounds(key: ChunkKey, view: &ViewKey, cfg: &GameConfig) -> bool {
+    let r = cfg.streaming.unload_radius;
     let dx = key.0 - view.center_x;
     let dz = key.2 - view.center_z;
-    dx * dx + dz * dz <= CHUNK_UNLOAD_RADIUS * CHUNK_UNLOAD_RADIUS
-        && key.1 >= view.bottom_y - 1
-        && key.1 <= view.top_y + 1
+    dx * dx + dz * dz <= r * r && key.1 >= view.bottom_y - 1 && key.1 <= view.top_y + 1
 }
 
 fn setup_voxel_world(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
@@ -958,13 +1025,15 @@ fn stream_chunks(
     mut commands: Commands,
     mut world: ResMut<VoxelWorld>,
     mut streaming: ResMut<ChunkStreaming>,
+    shared_cfg: Res<SharedConfig>,
     camera_query: Query<&GlobalTransform, With<Camera3d>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    let cfg = &shared_cfg.0;
     let Ok(camera) = camera_query.single() else {
         return;
     };
-    let view = compute_view(camera.translation());
+    let view = compute_view(camera.translation(), cfg);
 
     if streaming.last_view != Some(view) {
         streaming.last_view = Some(view);
@@ -972,14 +1041,15 @@ fn stream_chunks(
             &mut world,
             &mut streaming,
             &view,
+            cfg,
             &mut commands,
             &mut meshes,
         );
-        rebuild_pending(&world, &mut streaming, view);
+        rebuild_pending(&world, &mut streaming, view, cfg);
     }
 
-    // Сначала перестраиваем изменённые чанки.
-    let mut mesh_budget = CHUNK_MESHES_PER_FRAME;
+    // Перестройка грязных чанков
+    let mut mesh_budget = cfg.streaming.meshes_per_frame;
     let mut dirty: Vec<ChunkKey> = world.dirty_chunks.iter().copied().collect();
     dirty.sort_by_key(|key| {
         let dx = key.0 - view.center_x;
@@ -989,7 +1059,7 @@ fn stream_chunks(
     });
 
     for key in dirty {
-        if mesh_budget == 0 || streaming.in_flight.len() >= MAX_CONCURRENT_JOBS {
+        if mesh_budget == 0 || streaming.in_flight.len() >= cfg.streaming.max_concurrent_jobs {
             break;
         }
         if streaming.in_flight.contains_key(&key) {
@@ -1000,13 +1070,19 @@ fn stream_chunks(
             continue;
         }
         world.dirty_chunks.remove(&key);
-        schedule_job(&mut commands, &world, &mut streaming, key);
+        schedule_job(
+            &mut commands,
+            &world,
+            &mut streaming,
+            shared_cfg.0.clone(),
+            key,
+        );
         mesh_budget -= 1;
     }
 
-    // Затем грузим новые чанки.
-    let mut gen_budget = CHUNK_GENERATIONS_PER_FRAME;
-    while gen_budget > 0 && streaming.in_flight.len() < MAX_CONCURRENT_JOBS {
+    // Загрузка новых чанков
+    let mut gen_budget = cfg.streaming.generations_per_frame;
+    while gen_budget > 0 && streaming.in_flight.len() < cfg.streaming.max_concurrent_jobs {
         let Some(key) = streaming.pending.pop_front() else {
             break;
         };
@@ -1014,11 +1090,17 @@ fn stream_chunks(
         if world.chunks.contains_key(&key) || streaming.in_flight.contains_key(&key) {
             continue;
         }
-        if !key_in_load_bounds(key, &view) {
+        if !key_in_load_bounds(key, &view, cfg) {
             continue;
         }
 
-        schedule_job(&mut commands, &world, &mut streaming, key);
+        schedule_job(
+            &mut commands,
+            &world,
+            &mut streaming,
+            shared_cfg.0.clone(),
+            key,
+        );
         gen_budget -= 1;
     }
 }
@@ -1027,6 +1109,7 @@ fn schedule_job(
     commands: &mut Commands,
     world: &VoxelWorld,
     streaming: &mut ChunkStreaming,
+    cfg: Arc<GameConfig>,
     key: ChunkKey,
 ) {
     let job_id = streaming.next_job_id;
@@ -1037,7 +1120,7 @@ fn schedule_job(
     let edits = world.edits.clone();
 
     let task = AsyncComputeTaskPool::get().spawn(async move {
-        let (chunk, mesh) = generate_chunk_with_mesh(key, &chopped, &edits);
+        let (chunk, mesh) = generate_chunk_with_mesh(key, &cfg, &chopped, &edits);
         ChunkJobResult {
             key,
             job_id,
@@ -1049,14 +1132,20 @@ fn schedule_job(
     commands.spawn(ChunkJob(task));
 }
 
-fn rebuild_pending(world: &VoxelWorld, streaming: &mut ChunkStreaming, view: ViewKey) {
+fn rebuild_pending(
+    world: &VoxelWorld,
+    streaming: &mut ChunkStreaming,
+    view: ViewKey,
+    cfg: &GameConfig,
+) {
     streaming.pending.clear();
 
-    let radius_sq = CHUNK_LOAD_RADIUS * CHUNK_LOAD_RADIUS;
+    let radius = cfg.streaming.load_radius;
+    let radius_sq = radius * radius;
     let mut keys = Vec::new();
 
-    for dz in -CHUNK_LOAD_RADIUS..=CHUNK_LOAD_RADIUS {
-        for dx in -CHUNK_LOAD_RADIUS..=CHUNK_LOAD_RADIUS {
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
             if dx * dx + dz * dz > radius_sq {
                 continue;
             }
@@ -1087,12 +1176,13 @@ fn unload_far_chunks(
     world: &mut VoxelWorld,
     streaming: &mut ChunkStreaming,
     view: &ViewKey,
+    cfg: &GameConfig,
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
 ) {
     let mut to_unload = Vec::new();
     for &key in world.chunks.keys() {
-        if !key_in_unload_bounds(key, view) {
+        if !key_in_unload_bounds(key, view, cfg) {
             to_unload.push(key);
         }
     }
@@ -1101,11 +1191,10 @@ fn unload_far_chunks(
         unload_chunk(world, key, commands, meshes);
     }
 
-    // Маркеры деревьев удаляем, если их основание далеко.
     let mut trees_to_remove = Vec::new();
     for (&cell, &base) in &world.tree_bases {
-        let key = chunk_of_voxel(base);
-        if !key_in_unload_bounds(key, view) {
+        let key = chunk_of_voxel(base, cfg.world.chunk_size as i32);
+        if !key_in_unload_bounds(key, view, cfg) {
             trees_to_remove.push(cell);
         }
     }
@@ -1116,10 +1205,9 @@ fn unload_far_chunks(
         world.tree_bases.remove(&cell);
     }
 
-    // Чистим очередь от явно далеких ключей.
     streaming
         .pending
-        .retain(|key| key_in_unload_bounds(*key, view));
+        .retain(|key| key_in_unload_bounds(*key, view, cfg));
 }
 
 fn unload_chunk(
@@ -1142,10 +1230,13 @@ fn poll_chunk_jobs(
     mut commands: Commands,
     mut world: ResMut<VoxelWorld>,
     mut streaming: ResMut<ChunkStreaming>,
+    shared_cfg: Res<SharedConfig>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut jobs: Query<(Entity, &mut ChunkJob)>,
     mut chunk_query: Query<&mut Mesh3d, With<ChunkMarker>>,
 ) {
+    let cfg = &shared_cfg.0;
+
     for (entity, mut job) in &mut jobs {
         let Some(result) = block_on(poll_once(&mut job.0)) else {
             continue;
@@ -1159,7 +1250,7 @@ fn poll_chunk_jobs(
         streaming.in_flight.remove(&key);
 
         if let Some(view) = streaming.last_view {
-            if !key_in_unload_bounds(key, &view) {
+            if !key_in_unload_bounds(key, &view, cfg) {
                 continue;
             }
         }
@@ -1174,6 +1265,7 @@ fn poll_chunk_jobs(
                 &mut world,
                 &mut meshes,
                 &mut chunk_query,
+                cfg,
                 key,
                 mesh,
             );
@@ -1181,7 +1273,7 @@ fn poll_chunk_jobs(
             despawn_chunk_mesh(&mut world, key, &mut commands, &mut meshes);
         }
 
-        spawn_tree_markers(&mut commands, &mut world, &trees);
+        spawn_tree_markers(&mut commands, &mut world, cfg, &trees);
     }
 }
 
@@ -1190,6 +1282,7 @@ fn spawn_or_update_chunk_mesh(
     world: &mut VoxelWorld,
     meshes: &mut Assets<Mesh>,
     chunk_query: &mut Query<&mut Mesh3d, With<ChunkMarker>>,
+    cfg: &GameConfig,
     key: ChunkKey,
     mesh: Mesh,
 ) {
@@ -1207,11 +1300,12 @@ fn spawn_or_update_chunk_mesh(
         }
     }
 
+    let origin = chunk_origin(key, cfg.world.chunk_size as i32, cfg.world.voxel_size);
     let entity = commands
         .spawn((
             Mesh3d(handle.clone()),
             MeshMaterial3d(material),
-            Transform::from_translation(chunk_origin(key)),
+            Transform::from_translation(origin),
             Visibility::default(),
             ChunkMarker,
         ))
@@ -1235,7 +1329,12 @@ fn despawn_chunk_mesh(
     }
 }
 
-fn spawn_tree_markers(commands: &mut Commands, world: &mut VoxelWorld, trees: &[TreeData]) {
+fn spawn_tree_markers(
+    commands: &mut Commands,
+    world: &mut VoxelWorld,
+    cfg: &GameConfig,
+    trees: &[TreeData],
+) {
     for tree in trees {
         if world.chopped_trees.contains(&tree.cell) {
             continue;
@@ -1246,7 +1345,7 @@ fn spawn_tree_markers(commands: &mut Commands, world: &mut VoxelWorld, trees: &[
 
         let entity = commands
             .spawn((
-                Transform::from_translation(voxel_center(tree.base)),
+                Transform::from_translation(voxel_center(tree.base, cfg.world.voxel_size)),
                 TreeMarker {
                     cell: tree.cell,
                     base: tree.base,
@@ -1259,6 +1358,33 @@ fn spawn_tree_markers(commands: &mut Commands, world: &mut VoxelWorld, trees: &[
     }
 }
 
+/// Builds a small flat world for physics tests: three chunks in every
+/// direction around the origin and a solid stone floor at `floor_y`.
+#[cfg(test)]
+pub(crate) fn test_world(cfg: &GameConfig, floor_y: i32) -> VoxelWorld {
+    let cs_i32 = cfg.world.chunk_size as i32;
+    let mut world = VoxelWorld::default();
+
+    for cx in -1..=1 {
+        for cy in -1..=1 {
+            for cz in -1..=1 {
+                let key = (cx, cy, cz);
+                world
+                    .chunks
+                    .insert(key, Box::new(Chunk::new(key, cfg.world.chunk_size)));
+            }
+        }
+    }
+
+    for x in -cs_i32..cs_i32 * 2 {
+        for z in -cs_i32..cs_i32 * 2 {
+            world.set_voxel(cfg, IVec3::new(x, floor_y, z), VoxelType::Stone);
+        }
+    }
+
+    world
+}
+
 impl VoxelWorld {
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -1268,9 +1394,15 @@ impl VoxelWorld {
         self.chunks.values().map(|chunk| chunk.non_air).sum()
     }
 
-    pub fn set_voxel(&mut self, v: IVec3, voxel: VoxelType) -> bool {
-        let key = chunk_of_voxel(v);
-        let Some((lx, ly, lz)) = local_coords(key, v) else {
+    pub fn is_voxel_loaded(&self, cfg: &GameConfig, v: IVec3) -> bool {
+        let cs_i32 = cfg.world.chunk_size as i32;
+        self.chunks.contains_key(&chunk_of_voxel(v, cs_i32))
+    }
+
+    pub fn set_voxel(&mut self, cfg: &GameConfig, v: IVec3, voxel: VoxelType) -> bool {
+        let cs_i32 = cfg.world.chunk_size as i32;
+        let key = chunk_of_voxel(v, cs_i32);
+        let Some((lx, ly, lz)) = local_coords(key, v, cs_i32) else {
             return false;
         };
 
@@ -1293,15 +1425,13 @@ impl VoxelWorld {
         true
     }
 
-    pub fn remove_voxel(&mut self, voxel: IVec3) -> bool {
-        self.set_voxel(voxel, VoxelType::Air)
+    pub fn remove_voxel(&mut self, cfg: &GameConfig, voxel: IVec3) -> bool {
+        self.set_voxel(cfg, voxel, VoxelType::Air)
     }
 
-    /// Находит дерево, которому принадлежит стволовой воксель.
-    /// Нужно, чтобы считать повреждения конкретного дерева.
-    pub fn tree_cell_for_voxel(&self, voxel: IVec3) -> Option<(i32, i32)> {
+    pub fn tree_cell_for_voxel(&self, cfg: &GameConfig, voxel: IVec3) -> Option<(i32, i32)> {
         for &cell in self.tree_bases.keys() {
-            let Some(tree) = tree_for_cell(cell.0, cell.1) else {
+            let Some(tree) = tree_for_cell(cfg, cell.0, cell.1) else {
                 continue;
             };
             let (min, max) = tree.bounds();
@@ -1324,19 +1454,15 @@ impl VoxelWorld {
         None
     }
 
-    /// Полностью удаляет дерево: ствол и крону. Возвращает список
-    /// удалённых вокселей и entity маркера, чтобы вызывающий код мог
-    /// выдать дроп, заспавнить осколки и убрать маркер из мира.
     pub fn fell_tree(
         &mut self,
+        cfg: &GameConfig,
         cell: (i32, i32),
     ) -> (Vec<(IVec3, VoxelType)>, Option<Entity>) {
-        let Some(tree) = tree_for_cell(cell.0, cell.1) else {
+        let Some(tree) = tree_for_cell(cfg, cell.0, cell.1) else {
             return (Vec::new(), self.take_tree_marker(cell));
         };
 
-        // Помечаем дерево срубленным, чтобы стриминг не вернул его
-        // при перегенерации чанков.
         Arc::make_mut(&mut self.chopped_trees).insert(cell);
 
         let (min, max) = tree.bounds();
@@ -1350,7 +1476,7 @@ impl VoxelWorld {
                     };
 
                     let voxel = IVec3::new(x, y, z);
-                    if world_voxel_at(self, voxel) == kind && self.remove_voxel(voxel) {
+                    if world_voxel_at(self, cfg, voxel) == kind && self.remove_voxel(cfg, voxel) {
                         removed.push((voxel, kind));
                     }
                 }
@@ -1366,42 +1492,41 @@ impl VoxelWorld {
     }
 }
 
-pub fn world_voxel_at(world: &VoxelWorld, v: IVec3) -> VoxelType {
-    let key = chunk_of_voxel(v);
+pub fn world_voxel_at(world: &VoxelWorld, cfg: &GameConfig, v: IVec3) -> VoxelType {
+    let cs_i32 = cfg.world.chunk_size as i32;
+    let key = chunk_of_voxel(v, cs_i32);
     let Some(chunk) = world.chunks.get(&key) else {
         return VoxelType::Air;
     };
-    let Some((x, y, z)) = local_coords(key, v) else {
+    let Some((x, y, z)) = local_coords(key, v, cs_i32) else {
         return VoxelType::Air;
     };
     chunk.get_local(x, y, z)
 }
 
-// Совместимость со старым API: меш теперь локальный, но эта функция оставлена.
-pub fn generate_mesh(chunk: &Chunk, world: &VoxelWorld) -> Mesh {
-    let mut padded = vec![VoxelType::Air; PAD_VOXELS];
-    let min = chunk_min(chunk.key);
+pub fn generate_mesh(chunk: &Chunk, cfg: &GameConfig, world: &VoxelWorld) -> Mesh {
+    let chunk_size = chunk.chunk_size;
+    let cs_i32 = chunk_size as i32;
+    let pad = chunk_size + 2;
+    let pad_voxels = pad * pad * pad;
+    let mut padded = vec![VoxelType::Air; pad_voxels];
+    let min = chunk_min(chunk.key, cs_i32);
 
-    for z in -1..=CHUNK_SIZE_I32 {
-        for y in -1..=CHUNK_SIZE_I32 {
-            for x in -1..=CHUNK_SIZE_I32 {
-                let voxel = if x >= 0
-                    && y >= 0
-                    && z >= 0
-                    && x < CHUNK_SIZE_I32
-                    && y < CHUNK_SIZE_I32
-                    && z < CHUNK_SIZE_I32
+    for z in -1..=cs_i32 {
+        for y in -1..=cs_i32 {
+            for x in -1..=cs_i32 {
+                let voxel = if x >= 0 && y >= 0 && z >= 0 && x < cs_i32 && y < cs_i32 && z < cs_i32
                 {
                     chunk.get_local(x, y, z)
                 } else {
-                    world_voxel_at(world, min + IVec3::new(x, y, z))
+                    world_voxel_at(world, cfg, min + IVec3::new(x, y, z))
                 };
-                padded[padded_index(x, y, z)] = voxel;
+                padded[padded_index(chunk_size, x, y, z)] = voxel;
             }
         }
     }
 
-    mesh_from_padded(chunk.key, &padded).unwrap_or_else(|| {
+    mesh_from_padded(chunk.key, chunk_size, &padded, cfg).unwrap_or_else(|| {
         Mesh::new(
             bevy::render::mesh::PrimitiveTopology::TriangleList,
             default(),
@@ -1409,18 +1534,31 @@ pub fn generate_mesh(chunk: &Chunk, world: &VoxelWorld) -> Mesh {
     })
 }
 
-pub fn voxel_raycast(
+#[derive(Debug, Clone, Copy)]
+pub struct VoxelRaycastHit {
+    pub voxel: IVec3,
+    /// Нормаль грани, через которую луч вошёл в воксель.
+    /// У нулевого вокселя (камера внутри блока) нормаль равна нулю.
+    pub normal: IVec3,
+    /// Distance from the ray origin to the hit face.
+    pub distance: f32,
+}
+
+pub fn voxel_raycast_hit(
     world: &VoxelWorld,
+    cfg: &GameConfig,
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
-) -> Option<IVec3> {
+) -> Option<VoxelRaycastHit> {
+    let vs = cfg.world.voxel_size;
     let dir = direction.normalize_or_zero();
     if dir == Vec3::ZERO {
         return None;
     }
 
-    let mut current = (origin / VOXEL_SIZE).floor().as_ivec3();
+    let mut current = (origin / vs).floor().as_ivec3();
+    let mut normal = IVec3::ZERO;
 
     let step_x = if dir.x > 0.0 {
         1
@@ -1445,49 +1583,53 @@ pub fn voxel_raycast(
     };
 
     let t_delta_x = if dir.x != 0.0 {
-        VOXEL_SIZE / dir.x.abs()
+        vs / dir.x.abs()
     } else {
         f32::INFINITY
     };
     let t_delta_y = if dir.y != 0.0 {
-        VOXEL_SIZE / dir.y.abs()
+        vs / dir.y.abs()
     } else {
         f32::INFINITY
     };
     let t_delta_z = if dir.z != 0.0 {
-        VOXEL_SIZE / dir.z.abs()
+        vs / dir.z.abs()
     } else {
         f32::INFINITY
     };
 
     let mut t_max_x = if dir.x > 0.0 {
-        ((current.x + 1) as f32 * VOXEL_SIZE - origin.x) / dir.x
+        ((current.x + 1) as f32 * vs - origin.x) / dir.x
     } else if dir.x < 0.0 {
-        (current.x as f32 * VOXEL_SIZE - origin.x) / dir.x
+        (current.x as f32 * vs - origin.x) / dir.x
     } else {
         f32::INFINITY
     };
 
     let mut t_max_y = if dir.y > 0.0 {
-        ((current.y + 1) as f32 * VOXEL_SIZE - origin.y) / dir.y
+        ((current.y + 1) as f32 * vs - origin.y) / dir.y
     } else if dir.y < 0.0 {
-        (current.y as f32 * VOXEL_SIZE - origin.y) / dir.y
+        (current.y as f32 * vs - origin.y) / dir.y
     } else {
         f32::INFINITY
     };
 
     let mut t_max_z = if dir.z > 0.0 {
-        ((current.z + 1) as f32 * VOXEL_SIZE - origin.z) / dir.z
+        ((current.z + 1) as f32 * vs - origin.z) / dir.z
     } else if dir.z < 0.0 {
-        (current.z as f32 * VOXEL_SIZE - origin.z) / dir.z
+        (current.z as f32 * vs - origin.z) / dir.z
     } else {
         f32::INFINITY
     };
 
     let mut distance = 0.0;
     while distance <= max_distance {
-        if world_voxel_at(world, current) != VoxelType::Air {
-            return Some(current);
+        if world_voxel_at(world, cfg, current) != VoxelType::Air {
+            return Some(VoxelRaycastHit {
+                voxel: current,
+                normal,
+                distance,
+            });
         }
 
         if t_max_x <= t_max_y && t_max_x <= t_max_z {
@@ -1495,6 +1637,7 @@ pub fn voxel_raycast(
                 return None;
             }
             current.x += step_x;
+            normal = IVec3::new(-step_x, 0, 0);
             distance = t_max_x;
             t_max_x += t_delta_x;
         } else if t_max_y <= t_max_z {
@@ -1502,6 +1645,7 @@ pub fn voxel_raycast(
                 return None;
             }
             current.y += step_y;
+            normal = IVec3::new(0, -step_y, 0);
             distance = t_max_y;
             t_max_y += t_delta_y;
         } else {
@@ -1509,12 +1653,22 @@ pub fn voxel_raycast(
                 return None;
             }
             current.z += step_z;
+            normal = IVec3::new(0, 0, -step_z);
             distance = t_max_z;
             t_max_z += t_delta_z;
         }
     }
 
     None
+}
+
+pub fn voxel_raycast(
+    world: &VoxelWorld,
+    cfg: &GameConfig,
+    origin: Vec3,
+    direction: Vec3,
+) -> Option<IVec3> {
+    voxel_raycast_hit(world, cfg, origin, direction, cfg.mining.max_distance).map(|hit| hit.voxel)
 }
 
 pub struct VoxelPlugin;
@@ -1527,5 +1681,78 @@ impl Plugin for VoxelPlugin {
             .init_resource::<ChunkStreaming>()
             .add_systems(Startup, setup_voxel_world)
             .add_systems(Update, (poll_chunk_jobs, stream_chunks).chain());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_is_deterministic_and_not_flat() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let a = terrain_height_at(&cfg, 0, 0);
+        let b = terrain_height_at(&cfg, 280, 360);
+
+        assert_eq!(a, terrain_height_at(&cfg, 0, 0));
+        assert_eq!(b, terrain_height_at(&cfg, 280, 360));
+
+        let mut min = i32::MAX;
+        let mut max = i32::MIN;
+        for z in (0..800).step_by(40) {
+            for x in (0..800).step_by(40) {
+                let height = terrain_height_at(&cfg, x, z);
+                min = min.min(height);
+                max = max.max(height);
+            }
+        }
+        assert!(max - min >= 4, "terrain is too flat: {min}..{max}");
+    }
+
+    #[test]
+    fn spawn_is_in_the_dark_forest() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let spawn = IVec3::new(
+            (cfg.player.spawn_x / cfg.world.voxel_size) as i32,
+            0,
+            (cfg.player.spawn_z / cfg.world.voxel_size) as i32,
+        );
+        assert_eq!(biome_at(&cfg, spawn.x, spawn.z), Biome::DarkForest);
+    }
+
+    #[test]
+    fn biome_surfaces_have_voxel_definitions() {
+        let cfg = GameConfig::load("assets/config.toml");
+        for biome in [Biome::DarkForest, Biome::BloodFen, Biome::AshenWaste] {
+            assert!(
+                cfg.voxels.contains_key(&biome.surface()),
+                "missing surface voxel for {biome:?}"
+            );
+            if let Some(leaves) = biome.leaves() {
+                assert!(
+                    cfg.voxels.contains_key(&leaves),
+                    "missing leaves voxel for {biome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tree_bases_follow_the_terrain() {
+        let cfg = GameConfig::load("assets/config.toml");
+        let mut found = 0;
+        for cell_z in 0..24 {
+            for cell_x in 0..24 {
+                let Some(tree) = tree_for_cell(&cfg, cell_x, cell_z) else {
+                    continue;
+                };
+                assert_eq!(
+                    tree.base.y,
+                    terrain_height_at(&cfg, tree.base.x, tree.base.z) + 1
+                );
+                found += 1;
+            }
+        }
+        assert!(found > 0, "no trees generated in the sampled area");
     }
 }

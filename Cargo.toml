@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bevy = { version = "0.20.1", features = ["wayland"]}
+bevy = { version = "0.20.1", features = ["wayland", "wav"]}
 noise = "0.9.0"
 rand = "0.10.4"
+serde = "1.0.229"
+toml = "1.2.3"
+toml_edit = "0.25"

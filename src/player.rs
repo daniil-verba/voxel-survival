@@ -1,218 +1,218 @@
-// Импортируем всё из prelude Bevy (основные типы: App, Commands, Query, Vec3 и т.д.)
-// + специфичные типы для мыши и настроек окна
-use bevy::{input::mouse::MouseMotion, prelude::*};
-//use bevy::math::;
-use crate::voxel::*;
+use crate::{
+    config::{SharedConfig, parse_key_code},
+    crafting::CraftingState,
+    game_menu::PauseState,
+    i18n::Localization,
+    physics::{self, PlayerMotion},
+    survival::{self, SurvivalState},
+    voxel::VoxelWorld,
+    world::DayCycle,
+};
+use bevy::{
+    core_pipeline::tonemapping::Tonemapping, input::mouse::MouseMotion, post_process::bloom::Bloom,
+    prelude::*,
+};
 
-// ============================================================
-// КОНСТАНТЫ — настраиваемые параметры игры
-// ============================================================
-// Почему константы, а не хардкод в коде? Чтобы менять настройки
-// в одном месте, не лазя по всему файлу.
-
-const DEFAULT_MOVE_SPEED: f32 = 10.0; // Скорость движения (юнитов/сек)
-const DEFAULT_SENSITIVITY: f32 = 0.02; // Чувствительность мыши
-
-const CAMERA_POS_X: f32 = PLAYER_SPAWN_X; // Согласовано с зоной без деревьев
-const CAMERA_POS_Y: f32 = 6.6; // Над воксельной поверхностью: верх ~4.875 + рост 1.75
-const CAMERA_POS_Z: f32 = PLAYER_SPAWN_Z; // У края мира, чтобы сразу видеть воксельный ландшафт
-
-// ============================================================
-// РЕСУРСЫ — глобальные данные, существующие в единственном экземпляре
-// ============================================================
-
-#[derive(Resource)]
-struct CameraSettings {
-    sensitivity: f32,
-    move_speed: f32,
-}
-
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct CameraAngles {
-    yaw: f32,   // Поворот влево-вправо (вокруг оси Y)
-    pitch: f32, // Наклон вверх-вниз (вокруг оси X)
+    yaw: f32,
+    pitch: f32,
 }
-
-// Реализация Default нужна, чтобы Bevy мог создать ресурс через .init_resource()
-// Без этого компилятор не знает, какие значения подставить по умолчанию.
-impl Default for CameraSettings {
-    fn default() -> Self {
-        Self {
-            sensitivity: DEFAULT_SENSITIVITY,
-            move_speed: DEFAULT_MOVE_SPEED,
-        }
-    }
-}
-
-impl Default for CameraAngles {
-    fn default() -> Self {
-        Self {
-            yaw: 0.0,
-            pitch: 0.0,
-        }
-    }
-}
-
-// ============================================================
-// КОМПОНЕНТЫ — данные, прикреплённые к конкретным сущностям
-// ============================================================
-// Component в Bevy = поле в GameObject из Unity.
-// Маркер Player — это "бирка", чтобы Query мог найти именно камеру игрока,
-// а не другие камеры (если они появятся).
 
 #[derive(Component)]
 struct Player;
 
-// ============================================================
-// SETUP — создание начальной сцены
-// ============================================================
-fn setup_camera(mut commands: Commands) {
-    // commands.spawn() создаёт новую сущность (Entity) и возвращает её ID.
-    // В скобках — кортеж компонентов, которые мы "навешиваем" на сущность.
-    // Camera3d — говорит рендеру "это 3D-камера"
-    // Transform — хранит позицию и поворот
-    // Player — маркер, чтобы потом найти эту камеру через Query
+#[derive(Component)]
+struct DebugText;
+
+fn setup_camera(mut commands: Commands, cfg: Res<SharedConfig>) {
+    let p = &cfg.0.player;
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(CAMERA_POS_X, CAMERA_POS_Y, CAMERA_POS_Z),
+        Tonemapping::AcesFitted,
+        Bloom::NATURAL,
+        Transform::from_xyz(p.spawn_x, p.spawn_y, p.spawn_z),
         Player,
     ));
 }
 
-// ============================================================
-// КАМЕРА — вращение мышью
-// ============================================================
 fn camera_look(
-    mut mouse_motion: MessageReader<MouseMotion>, // Поток событий мыши
-    mut query: Query<&mut Transform, With<Player>>, // Находим камеру по маркеру
-    setting: Res<CameraSettings>,                 // Глобальные настройки
-    mut angles: ResMut<CameraAngles>,             // Глобальные углы (mutable, т.к. меняем)
+    mut mouse_motion: MessageReader<MouseMotion>,
+    mut query: Query<&mut Transform, With<Player>>,
+    cfg: Res<SharedConfig>,
+    crafting: Res<CraftingState>,
+    pause: Res<PauseState>,
+    mut angles: ResMut<CameraAngles>,
 ) {
-    // Получаем Transform камеры. single_mut() — "я уверен, что такая сущность одна".
-    let mut transform = query.single_mut().unwrap();
-
-    // Читаем все события движения мыши за этот кадр
+    let Ok(mut transform) = query.single_mut() else {
+        return;
+    };
+    let sens = cfg.0.player.sensitivity;
+    let blocked = crafting.is_menu_open() || pause.open;
+    // Keep draining motion while a menu is open so the camera does not jump
+    // when the player resumes.
     for event in mouse_motion.read() {
-        // delta.x — горизонтальное движение мыши (пиксели)
-        // delta.y — вертикальное движение мыши
-        // Умножаем на sensitivity, чтобы контролировать скорость поворота
-        angles.yaw -= event.delta.x * setting.sensitivity;
-        angles.pitch -= event.delta.y * setting.sensitivity;
-
-        // Ограничиваем pitch, чтобы камера не перевернулась вверх ногами
-        // -1.5 и 1.5 радиан ≈ ±85 градусов
-        angles.pitch = angles.pitch.clamp(-1.5, 1.5);
-
-        // Собираем кватернион поворота из углов Эйлера
-        // YXZ — порядок вращения: сначала yaw (Y), потом pitch (X), roll = 0
+        if blocked {
+            continue;
+        }
+        angles.yaw -= event.delta.x * sens;
+        angles.pitch = (angles.pitch - event.delta.y * sens).clamp(-1.5, 1.5);
         transform.rotation = Quat::from_euler(EulerRot::YXZ, angles.yaw, angles.pitch, 0.0);
     }
 }
 
-// ============================================================
-// ДВИЖЕНИЕ — WASD относительно направления камеры
-// ============================================================
+#[allow(clippy::too_many_arguments)]
 fn camera_movement(
-    keyboard: Res<ButtonInput<KeyCode>>, // Состояние клавиатуры
+    keyboard: Res<ButtonInput<KeyCode>>,
     mut query: Query<&mut Transform, With<Player>>,
-    setting: Res<CameraSettings>,
-    time: Res<Time>, // Нужно для delta_secs, чтобы скорость не зависела от FPS
+    cfg: Res<SharedConfig>,
+    crafting: Res<CraftingState>,
+    pause: Res<PauseState>,
+    survival: Res<SurvivalState>,
+    world: Res<VoxelWorld>,
+    mut motion: ResMut<PlayerMotion>,
+    time: Res<Time>,
 ) {
-    // Скорость умножаем на delta_secs — это время между кадрами в секундах.
-    // Если FPS = 60, delta_secs ≈ 0.016. Если FPS = 120, delta_secs ≈ 0.008.
-    // Так камера пройдёт одинаковое расстояние за секунду при любом FPS.
-    let speed = setting.move_speed * time.delta_secs();
-    let mut transform = query.single_mut().unwrap();
+    if crafting.is_menu_open() || pause.open || survival.respawn_requested {
+        return;
+    }
+    let Ok(mut transform) = query.single_mut() else {
+        return;
+    };
+    let cfg = &cfg.0;
+    let dt = time.delta_secs().min(0.1);
+    if dt <= 0.0 {
+        return;
+    }
 
-    // Получаем вектор "вперёд" относительно камеры
-    // forward() возвращает Dir3 (направленный вектор), конвертируем в Vec3
+    if keyboard.just_pressed(KeyCode::Space) && motion.grounded {
+        motion.vertical_velocity = cfg.player.jump_speed;
+        motion.grounded = false;
+    }
+
     let mut forward = transform.forward().as_vec3();
-    forward.y = 0.0; // Обнуляем Y, чтобы не двигаться вверх/вниз при взгляде в пол
-    forward = forward.normalize_or_zero(); // Нормализуем (длина = 1)
-
-    // Получаем вектор "вправо" относительно камеры
+    forward.y = 0.0;
+    forward = forward.normalize_or_zero();
     let mut right = transform.right().as_vec3();
     right.y = 0.0;
     right = right.normalize_or_zero();
 
-    // Начинаем с нулевого вектора — это нейтральный элемент для сложения
     let mut move_dir = Vec3::ZERO;
-
-    // Накапливаем направления от нажатых клавиш
     if keyboard.pressed(KeyCode::KeyW) {
         move_dir += forward;
-    } // Вперёд
+    }
     if keyboard.pressed(KeyCode::KeyA) {
         move_dir -= right;
-    } // Влево
+    }
     if keyboard.pressed(KeyCode::KeyD) {
         move_dir += right;
-    } // Вправо
+    }
     if keyboard.pressed(KeyCode::KeyS) {
         move_dir -= forward;
-    } // Назад
+    }
 
-    // Если что-то нажато (длина вектора > 0), нормализуем и двигаем
-    // Нормализация нужна, чтобы диагональ (W+D) не была быстрее прямой в √2 раз
     if move_dir.length_squared() > 0.0 {
-        move_dir = move_dir.normalize();
-        transform.translation += move_dir * speed;
+        let sprinting = parse_key_code(&cfg.needs.sprint_key)
+            .is_some_and(|key| keyboard.pressed(key))
+            && survival::can_sprint(cfg, &survival);
+        let mut speed = cfg.player.move_speed * survival::speed_multiplier(cfg, &survival);
+        if sprinting {
+            speed *= cfg.needs.sprint_multiplier;
+        }
+        let horizontal = move_dir.normalize() * speed * dt;
+        let can_step = motion.grounded;
+        let stepped_x = physics::move_horizontal(
+            &world,
+            cfg,
+            &mut transform.translation,
+            Vec3::new(horizontal.x, 0.0, 0.0),
+            can_step,
+        );
+        physics::move_horizontal(
+            &world,
+            cfg,
+            &mut transform.translation,
+            Vec3::new(0.0, 0.0, horizontal.z),
+            can_step && !stepped_x,
+        );
     }
 
-    // Вывод позиции только в debug-сборке (cargo run), в release код убирается
-    #[cfg(debug_assertions)]
-    println!("CameraPosition: {}", transform.translation);
-}
+    motion.vertical_velocity =
+        (motion.vertical_velocity - cfg.player.gravity * dt).max(-cfg.player.max_fall_speed);
+    let vertical_delta = motion.vertical_velocity * dt;
+    motion.grounded = false;
+    if physics::move_vertical(&world, cfg, &mut transform.translation, vertical_delta) {
+        if vertical_delta < 0.0 {
+            motion.grounded = true;
+        }
+        motion.vertical_velocity = 0.0;
+    }
 
-// ============================================================
-// ВЫХОД — закрытие игры по Escape
-// ============================================================
-fn escape_to_exit(keyboard: Res<ButtonInput<KeyCode>>, mut exit: MessageWriter<AppExit>) {
-    // just_pressed срабатывает один раз при нажатии (не каждый кадр, пока зажата)
-    if keyboard.just_pressed(KeyCode::Escape) {
-        exit.write(AppExit::Success); // Отправляем сообщение о выходе
+    // Standing on the ground can leave a tiny gap after the last movement
+    // substep; probe a little below the feet so jumping stays responsive.
+    if !motion.grounded && motion.vertical_velocity <= 0.0 {
+        let probe = (cfg.world.voxel_size * 0.25).max(0.005);
+        if physics::body_collides(&world, cfg, transform.translation - Vec3::Y * probe, 0.0) {
+            motion.grounded = true;
+        }
+    }
+
+    if transform.translation.y < -20.0 {
+        transform.translation =
+            Vec3::new(cfg.player.spawn_x, cfg.player.spawn_y, cfg.player.spawn_z);
+        motion.vertical_velocity = 0.0;
+        motion.grounded = false;
     }
 }
 
-// Подключение плагинов для инициализации ресурсов
-pub struct PlayerPlugin;
-
-impl Plugin for PlayerPlugin {
-    fn build(&self, app: &mut App) {
-        // Регистрируем ресурсы — Bevy создаст их один раз при старте
-        app.init_resource::<CameraSettings>()
-            .init_resource::<CameraAngles>()
-            // Startup — системы, которые выполняются один раз при запуске
-            .add_systems(Startup, setup_camera)
-            .add_systems(Startup, setup_debug_ui)
-            // Update — системы, которые выполняются каждый кадр
-            .add_systems(
-                Update,
-                (
-                    camera_look,
-                    camera_movement,
-                    escape_to_exit,
-                    update_debug_ui,
-                ),
-            );
+fn respawn_player(
+    cfg: Res<SharedConfig>,
+    localization: Res<Localization>,
+    mut survival: ResMut<SurvivalState>,
+    mut motion: ResMut<PlayerMotion>,
+    mut query: Query<&mut Transform, With<Player>>,
+) {
+    if !survival.respawn_requested {
+        return;
     }
+
+    let Ok(mut transform) = query.single_mut() else {
+        return;
+    };
+
+    transform.translation = Vec3::new(
+        cfg.0.player.spawn_x,
+        cfg.0.player.spawn_y,
+        cfg.0.player.spawn_z,
+    );
+    motion.vertical_velocity = 0.0;
+    motion.grounded = false;
+
+    survival.health = cfg.0.needs.max_health;
+    survival.hunger = cfg.0.needs.max_hunger;
+    survival.temperature = cfg.0.needs.day_temperature;
+    survival.fatigue = 0.0;
+    survival.starving = false;
+    survival.respawn_requested = false;
+    survival.notify(localization.tr("You wake up at the spawn."));
 }
 
-#[derive(Component)]
-struct DebugText;
-
-fn setup_debug_ui(mut commands: Commands) {
+fn setup_debug_ui(mut commands: Commands, localization: Res<Localization>) {
     commands.spawn((
-        Text::new("Debug"),
+        Text::new(localization.tr("Debug")),
         TextFont {
-            font_size: bevy::text::FontSize::Px(16.0),
+            font_size: FontSize::Px(12.0),
             ..default()
         },
-        TextColor(Color::WHITE),
+        TextColor(Color::srgb(0.92, 0.92, 0.92)),
+        TextShadow {
+            offset: Vec2::new(1.0, 1.0),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.8),
+        },
         Node {
             position_type: PositionType::Absolute,
-            top: Val::Px(10.0),
-            left: Val::Px(10.0),
+            top: Val::Px(8.0),
+            left: Val::Px(8.0),
             ..default()
         },
         DebugText,
@@ -222,22 +222,45 @@ fn setup_debug_ui(mut commands: Commands) {
 fn update_debug_ui(
     diagnostic: Res<bevy::diagnostic::DiagnosticsStore>,
     voxel_world: Res<VoxelWorld>,
+    day: Res<DayCycle>,
+    localization: Res<Localization>,
     mut query: Query<&mut Text, With<DebugText>>,
 ) {
     let Ok(mut text) = query.single_mut() else {
         return;
     };
-
     let fps = diagnostic
         .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FPS)
-        .and_then(|fps| fps.smoothed())
+        .and_then(|f| f.smoothed())
         .unwrap_or(0.0);
-    let chunk_count = voxel_world.chunk_count();
-    let voxel_count = voxel_world.voxel_count();
 
-    // В Bevy 0.20 Text хранит строку напрямую
     *text = Text::new(format!(
-        "FPS: {:.0}\nChunks: {}\nVoxels: {}",
-        fps, chunk_count, voxel_count
+        "FPS: {:.0}\n{}: {}\n{}: {}\n{}: {}",
+        fps,
+        localization.tr("Chunks"),
+        voxel_world.chunk_count(),
+        localization.tr("Voxels"),
+        voxel_world.voxel_count(),
+        localization.tr("Time"),
+        day.clock_label()
     ));
+}
+
+pub struct PlayerPlugin;
+
+impl Plugin for PlayerPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<CameraAngles>()
+            .init_resource::<PlayerMotion>()
+            .add_systems(Startup, (setup_camera, setup_debug_ui))
+            .add_systems(
+                Update,
+                (
+                    camera_look,
+                    respawn_player,
+                    camera_movement,
+                    update_debug_ui,
+                ),
+            );
+    }
 }
